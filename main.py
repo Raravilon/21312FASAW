@@ -2580,9 +2580,15 @@ async def presents(interaction: discord.Interaction):
     owned = db.get_gifts(interaction.guild.id, interaction.user.id)
     view = PresentsView(interaction.user, owned)
     lines = [f"**{gift_name(k)}** x{v}" for k, v in owned.items() if k in PRESENT_REWARDS] or ["No presents in your inventory yet."]
+    embed = discord.Embed(
+        title="Christmas Presents",
+        description="\n".join(lines[:12]) or "No presents yet.",
+        colour=CREAM,
+    )
+    embed.set_footer(text="Use /open_present to open a specific present.")
     await interaction.response.send_message(
         content=f"Your Christmas presents:\n{', '.join(lines[:4])}",
-        embed=discord.Embed(title="Christmas Presents", description="\n".join(lines[:12]) or "No presents yet.", colour=CREAM, footer="Use /open_present to open a specific present."),
+        embed=embed,
         view=view,
         ephemeral=True,
     )
@@ -2638,7 +2644,6 @@ async def open_present_for(interaction: discord.Interaction, key: str):
 async def announce_present(message_channel, guild_id: int, user: discord.Member, key: str, source_text: str):
     owned = db.get_gifts(guild_id, user.id)
     view = PresentsView(user, owned)
-    view.build()
     embed = discord.Embed(
         title="Christmas Present Unlocked!",
         description=f"{user.mention}, you just got a **{gift_name(key)}**! Click below to open it, or use **/open_present**.\n\n*{source_text}*",

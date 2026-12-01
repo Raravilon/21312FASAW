@@ -25,6 +25,14 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 GUILD_ID = int(os.getenv("GUILD_ID", "1564401949019869224"))
 WELCOME_CHANNEL_ID = int(os.getenv("WELCOME_CHANNEL_ID", "1564405099004956702"))
 VERIFY_CHANNEL_ID = int(os.getenv("VERIFY_CHANNEL_ID", "1564405761105461379"))
+CALENDAR_CHANNEL_ID = int(os.getenv("CALENDAR_CHANNEL_ID", "1577395333397225604"))
+CHRISTMAS_TREE_CHANNEL_ID = int(os.getenv("CHRISTMAS_TREE_CHANNEL_ID", "1577404640054612038"))
+CHRISTMAS_START = int(os.getenv("CHRISTMAS_START", "0"))  # Unix timestamp; 0 means first bot start
+CHRISTMAS_END_DAY = 30
+CHRISTMAS_MESSAGE_CHANNELS = {
+    1564791988010881034, 1575154751723671682, 1564975923508416552,
+    1564792076900507790, 1564803221417893991, 1567786844068778085,
+}
 
 # Optional: channel for bot warnings to moderators (0 = look for a channel
 # named "mod-log" or "moderator-only")
@@ -334,7 +342,30 @@ class Database:
         self.conn.execute("CREATE TABLE IF NOT EXISTS fishing_weekly (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, week_key TEXT NOT NULL, quest_key TEXT NOT NULL, claimed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, user_id, week_key))")
         self.conn.execute("CREATE TABLE IF NOT EXISTS fishing_item_events (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, item_key TEXT NOT NULL, caught_at INTEGER NOT NULL)")
         self.conn.execute("CREATE TABLE IF NOT EXISTS fishing_server_settings (guild_id INTEGER PRIMARY KEY, next_boss TEXT NOT NULL DEFAULT '')")
+        self.conn.execute("CREATE TABLE IF NOT EXISTS gifts (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, gift TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (guild_id, user_id, gift))")
+        self.conn.execute("CREATE TABLE IF NOT EXISTS event_state (guild_id INTEGER NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL DEFAULT '', PRIMARY KEY (guild_id, key))")
 
+        self.conn.commit()
+
+    def add_gift(self, guild_id: int, user_id: int, gift: str, amount: int = 1):
+        self.conn.execute("INSERT INTO gifts (guild_id, user_id, gift, count) VALUES (?, ?, ?, ?) ON CONFLICT(guild_id, user_id, gift) DO UPDATE SET count = count + excluded.count", (guild_id, user_id, gift, amount))
+        self.conn.commit()
+
+    def get_gifts(self, guild_id: int, user_id: int) -> dict[str, int]:
+        return {row[0]: row[1] for row in self.conn.execute("SELECT gift, count FROM gifts WHERE guild_id=? AND user_id=? AND count>0", (guild_id, user_id)).fetchall()}
+
+    def remove_gift(self, guild_id: int, user_id: int, gift: str, amount: int = 1) -> bool:
+        cur = self.conn.execute("UPDATE gifts SET count=count-? WHERE guild_id=? AND user_id=? AND gift=? AND count>=?", (amount, guild_id, user_id, gift, amount))
+        self.conn.execute("DELETE FROM gifts WHERE guild_id=? AND user_id=? AND gift=? AND count<=0", (guild_id, user_id, gift))
+        self.conn.commit()
+        return cur.rowcount == 1
+
+    def get_event_state(self, guild_id: int, key: str, default: str = "") -> str:
+        row = self.conn.execute("SELECT value FROM event_state WHERE guild_id=? AND key=?", (guild_id, key)).fetchone()
+        return row[0] if row else default
+
+    def set_event_state(self, guild_id: int, key: str, value: str):
+        self.conn.execute("INSERT INTO event_state (guild_id, key, value) VALUES (?, ?, ?) ON CONFLICT(guild_id, key) DO UPDATE SET value=excluded.value", (guild_id, key, value))
         self.conn.commit()
 
     def get_setting(self, key: str, default: str) -> str:
@@ -474,6 +505,13 @@ class Database:
 
     def add_currency(self, guild_id: int, user_id: int, mups: float, vups: float):
         self._ensure(guild_id, user_id)
+        gifts = self.get_gifts(guild_id, user_id)
+        if "frozen_coin" in gifts:
+            if random.random() < 0.50:
+                mups, vups = 0, 0
+            else:
+                mups *= 1.10
+                vups *= 1.10
         self.conn.execute("UPDATE users SET mups = ROUND(mups + ?, 2), vups = ROUND(vups + ?, 2) WHERE guild_id = ? AND user_id = ?", (mups, vups, guild_id, user_id))
         self.conn.commit()
 
@@ -554,17 +592,18 @@ class Database:
         self.conn.commit()
         return row[0] <= 0
 
-    def remove_treat(self, guild_id: int, user_id: int, treat: str):
-        """Removes one copy."""
-        self.conn.execute(
-            "UPDATE treats SET count = count - 1 WHERE guild_id = ? AND user_id = ? AND treat = ?",
-            (guild_id, user_id, treat),
+    def remove_treat(self, guild_id: int, user_id: int, treat: str, amount: int = 1) -> bool:
+        """Removes copies without allowing the count to go below zero."""
+        cursor = self.conn.execute(
+            "UPDATE treats SET count = count - ? WHERE guild_id = ? AND user_id = ? AND treat = ? AND count >= ?",
+            (amount, guild_id, user_id, treat, amount),
         )
         self.conn.execute(
             "DELETE FROM treats WHERE guild_id = ? AND user_id = ? AND treat = ? AND count <= 0",
             (guild_id, user_id, treat),
         )
         self.conn.commit()
+        return cursor.rowcount == 1
 
     def treat_totals(self, guild_id: int):
         """Returns [(user_id, how many different treats)]."""
@@ -789,6 +828,40 @@ class Database:
         ).fetchall()
 
 db = Database(DB_PATH)
+
+# ======================================================================
+#  Christmas 2026 event data
+# ======================================================================
+GIFTS = [
+    ("frozen_coin", "Frozen Coin"), ("gingerbread_cat", "Gingerbread Cat"),
+    ("snowflake", "Snowflake"), ("frosted_candy_cane", "Frosted Candy Cane"),
+    ("mittens", "Mittens"), ("tiny_present", "Tiny Present"),
+    ("present", "Present"), ("big_present", "Big Present"),
+    ("holiday_sweater", "Holiday Sweater"), ("star_ornament", "Star Ornament"),
+    ("elf_hat", "Elf Hat"), ("golden_bell", "Golden Bell"),
+    ("north_star", "North Star"), ("maple_snowman", "Maple Snowman"),
+]
+GIFT_NAMES = dict(GIFTS)
+GIFT_INFO = {
+    "frozen_coin": "+10% currency, but a 50% chance to receive no currency.",
+    "gingerbread_cat": "Changes /pat into a festive Gingerbread Cat interaction.",
+    "snowflake": "Stackable event currency. Snowflakes also improve the Christmas Tree.",
+    "frosted_candy_cane": "35% chance for /daily to give double rewards.",
+    "mittens": "+50% luck for Christmas fish.",
+    "tiny_present": "Reply to someone to give them a Tiny Present.",
+    "present": "Reply to someone to give them a Present.",
+    "big_present": "Reply to someone to give them a Big Present.",
+    "holiday_sweater": "+15 luck everywhere.",
+    "star_ornament": "Collect six different Orbs for its milestone rewards.",
+    "elf_hat": "/daily cooldown becomes 15 hours.",
+    "golden_bell": "+20% fishing and present luck for one week when activated.",
+    "north_star": "Unlocks the special Christmas rod.",
+    "maple_snowman": "A rare festive collector gift.",
+}
+TREE_LEVEL_XP = 115
+
+def gift_name(key: str) -> str:
+    return GIFT_NAMES.get(key, key)
 
 # ======================================================================
 #  Level math and formatting
@@ -1026,16 +1099,34 @@ SHOP_CATEGORIES = {
 
 }
 
+# Seasonal collections are shown in the same category picker as the existing role collections.
+SHOP_CATEGORIES["christmas"] = {
+    "label": "Christmas Collection",
+    "flag": "EVENT",
+    "items": [
+        {"key": "jolly_miao_miao", "name": "Jolly Miao Miao snow leopard", "emoji": "jolly_meao", "role": "Jolly Miao Miao snow leopard", "description": "A very festive snow leopard.", "mups": 2000, "vups": 0},
+        {"key": "lonely_winter", "name": "Lonely Winter", "emoji": "lonelychristmas", "role": "Lonely Winter", "description": "A tiny winter friend.", "mups": 1, "vups": 0},
+        {"key": "jolly_sillines", "name": "Jolly Sillines", "emoji": "jolly_sillines", "role": "Jolly Sillines", "description": "Maximum holiday silliness.", "mups": 67, "vups": 0},
+        {"key": "jolly_wolf", "name": "Jolly Wolf", "emoji": "Jolly Wolf", "role": "Jolly Wolf", "description": "A wolf in a holiday mood.", "mups": 1400, "vups": 0},
+    ],
+}
+SHOP_CATEGORIES["furry"] = {
+    "label": "Furry Collection", "flag": "", "items": [
+        {"key": "jolly_wolf_furry", "name": "Jolly Wolf", "emoji": "Jolly Wolf", "role": "Jolly Wolf", "description": "A festive furry collection role.", "mups": 1400, "vups": 0},
+    ],
+}
+SHOP_CATEGORIES["boykisser"] = {"label": "Boykisser Collection", "flag": "", "items": []}
 def get_active_shop_categories():
-    # Role shop works like fish daily merchant: ONLY 3 items per day, refresh 00:00 UTC.
+    # Keep the daily shelf, while also exposing the permanent collection selector.
     try:
         daily = daily_shop_items()
     except Exception:
         daily = []
-    if daily:
-        return {"daily": {"label": "Daily Shop", "flag": "3 items, refresh 00:00 UTC", "items": daily}}
-    # fallback if pool empty: show everything
     active = {}
+    if daily:
+        active["daily"] = {"label": "Daily Shop", "flag": "3 items, refresh 00:00 UTC", "items": daily}
+
+    # Permanent collections remain available beside the daily shelf.
     now = time.time()
     for key, data in SHOP_CATEGORIES.items():
         if "expiry" in data and now > data["expiry"]: continue
@@ -1457,8 +1548,10 @@ class SillyBot(discord.Client):
         self.add_view(VerifyView())
         self.add_view(CreateVoiceView())
         self.add_view(GetRolesView())
-        self.add_view(InventoryView())
+        # Inventory is user-specific and is created per command.
         self.add_view(ApplicationsView())
+        self.add_view(CalendarView())
+        christmas_calendar.start()
         voice_tracker.start()
         voice_cleanup.start()
         mute_checker.start()
@@ -1667,6 +1760,82 @@ async def release_mute(guild: discord.Guild, user_id: int, notify: bool = True) 
 
 
 # ======================================================================
+#  Christmas event tasks and UI
+# ======================================================================
+def christmas_day(guild_id: int) -> int:
+    started = int(db.get_event_state(guild_id, "christmas_started", "0") or 0)
+    if not started:
+        started = int(time.time())
+        db.set_event_state(guild_id, "christmas_started", str(started))
+    return min(31, max(1, int((time.time() - started) // 86400) + 1))
+
+def christmas_tree_embed(guild: discord.Guild) -> discord.Embed:
+    xp = int(db.get_event_state(guild.id, "tree_xp", "0") or 0)
+    level = min(115, xp // TREE_LEVEL_XP + 1)
+    progress = xp % TREE_LEVEL_XP
+    bars = "█" * min(20, int(20 * progress / TREE_LEVEL_XP)) + "░" * max(0, 20 - int(20 * progress / TREE_LEVEL_XP))
+    tiny = level
+    presents = level // 5
+    big = level // 10
+    days_left = max(0, CHRISTMAS_END_DAY - christmas_day(guild.id) + 1)
+    embed = discord.Embed(title="🎄 CHRISTMAS TREE 🎄", colour=PINK)
+    embed.description = (
+        f"*DAYS LEFT: {days_left}*\n\n"
+        "```text\n               ★\n              / \\\n             / * \\\n            /  o  \\\n           / *   * \\\n          /  o   o  \\\n         / *   @   * \\\n        /  o   *   o  \\\n       / *   o   o   * \\\n      /  @   *   *   @  \\\n     / *   o   @   o   * \\\n    /_________________________\\\n              |   |\n              |___|\n```\n"
+        f"**Tree lvl:** {level}/115\n`{bars}` {progress}/{TREE_LEVEL_XP} XP\n\n"
+        f"Tiny presents: {tiny}\nPresents: {presents}\nBig Presents: {big}\n\n"
+        f"**Current Tree's Boost:** +{level * 0.2:.1f}% XP, +{(level // 3) * 0.2:.1f}% fish luck, +{(level // 5) * 0.3:.1f}% currency\n\n"
+        "Talk in chat! Every message in the event channels gives you a Snowflake."
+    )
+    return embed
+
+class CalendarView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Claim Reward", style=discord.ButtonStyle.success, custom_id="christmas_claim_reward")
+    async def claim(self, interaction: discord.Interaction, button: discord.ui.Button):
+        day = christmas_day(interaction.guild.id)
+        claimed = db.get_flag(interaction.guild.id, interaction.user.id, f"calendar_claim_{day}")
+        if claimed:
+            await interaction.response.send_message("You already claimed today's reward!", ephemeral=True)
+            return
+        db.set_flag(interaction.guild.id, interaction.user.id, f"calendar_claim_{day}", 1)
+        special = {1: ("snowflake", 50), 5: ("snowflake", 50), 20: ("snowflake", 1000), 25: ("snowflake", 5000), 31: ("snowflake", 10000)}
+        key, amount = special.get(day, ("snowflake", 25))
+        db.add_gift(interaction.guild.id, interaction.user.id, key, amount)
+        await interaction.response.send_message(f"🎁 Day {day} reward claimed: **{amount} Snowflakes**!", ephemeral=True)
+        if key in PRESENT_REWARDS:
+            await announce_present(interaction.channel, interaction.guild.id, interaction.user, key, "SillyMass calendar reward.")
+
+@tasks.loop(hours=1)
+async def christmas_calendar():
+    guild = client.get_guild(GUILD_ID)
+    if guild is None: return
+    channel = guild.get_channel(CALENDAR_CHANNEL_ID)
+    if channel is None: return
+    day = christmas_day(guild.id)
+    old_id = db.get_event_state(guild.id, "calendar_message", "0")
+    if db.get_event_state(guild.id, "calendar_day", "0") == str(day) and old_id:
+        return
+    if old_id:
+        try:
+            old = await channel.fetch_message(int(old_id)); await old.delete()
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException): pass
+    message = await channel.send(embed=discord.Embed(title="SillyMass calendar!", description=f"**Day: {day}/31**\n\nStart of SillyMass is here sillies!!\n\nCollect your gift clicking down below!", colour=CREAM), view=CalendarView())
+    db.set_event_state(guild.id, "calendar_message", str(message.id))
+    db.set_event_state(guild.id, "calendar_day", str(day))
+    tree_channel = guild.get_channel(CHRISTMAS_TREE_CHANNEL_ID)
+    if tree_channel is not None:
+        old_tree = db.get_event_state(guild.id, "tree_message", "0")
+        if old_tree:
+            try:
+                msg = await tree_channel.fetch_message(int(old_tree)); await msg.edit(embed=christmas_tree_embed(guild))
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException): pass
+        else:
+            msg = await tree_channel.send(embed=christmas_tree_embed(guild)); db.set_event_state(guild.id, "tree_message", str(msg.id))
+
+# ======================================================================
 #  Background tasks
 # ======================================================================
 @tasks.loop(seconds=60)
@@ -1855,6 +2024,44 @@ async def on_message(message: discord.Message):
     now_f = time.time()
     now = int(now_f)
     treats = db.get_treats(gid, member.id)
+
+    # Christmas event progress is separate from player XP. Each real message awards one Snowflake.
+    if message.channel.id in CHRISTMAS_MESSAGE_CHANNELS and is_real_message(key, message.content):
+        db.add_gift(gid, member.id, "snowflake", 1)
+        tree_xp = int(db.get_event_state(gid, "tree_xp", "0") or 0) + 1
+        db.set_event_state(gid, "tree_xp", str(tree_xp))
+        personal_xp = int(db.get_flag(gid, member.id, "christmas_xp")) + 1
+        old_level = personal_xp - 1
+        new_level = personal_xp
+        db.set_flag(gid, member.id, "christmas_xp", personal_xp)
+        unlocked = []
+        if old_level < 1 <= new_level:
+            db.add_gift(gid, member.id, "tiny_present")
+            unlocked.append(("tiny_present", "The Christmas Tree reached level 1."))
+        if old_level < 5 <= new_level:
+            db.add_gift(gid, member.id, "present")
+            unlocked.append(("present", "The Christmas Tree reached level 5."))
+        if old_level < 10 <= new_level:
+            db.add_gift(gid, member.id, "big_present")
+            unlocked.append(("big_present", "The Christmas Tree reached level 10."))
+        for key, source_text in unlocked:
+            await announce_present(message.channel, gid, member, key, source_text)
+        if message.reference is not None and message.reference.message_id:
+            gifts = db.get_gifts(gid, member.id)
+            gift_key = next((k for k in ("big_present", "present", "tiny_present") if gifts.get(k, 0) > 0), None)
+            if gift_key:
+                try:
+                    replied = message.mentions[0] if message.mentions else None
+                    if replied is None:
+                        original = message.reference.resolved
+                        if not isinstance(original, discord.Message):
+                            original = await message.channel.fetch_message(message.reference.message_id)
+                        replied = original.author
+                    if replied and not replied.bot and db.remove_gift(gid, member.id, gift_key):
+                        db.add_gift(gid, replied.id, gift_key)
+                        await announce_present(message.channel, gid, replied, gift_key, f"{member.display_name} gave this present by replying to your message.")
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    pass
 
     # --- art channel: the bot puts the first heart under every picture ---
     if message.channel.id == ART_CHANNEL_ID and message_has_art(message):
@@ -2234,8 +2441,9 @@ def revives_used(guild_id: int, user_id: int, now: float) -> int:
 def revives_left(guild_id: int, user_id: int, treats: dict, now: float) -> int:
     return max(0, revive_limit(treats) - revives_used(guild_id, user_id, now))
 
-def daily_timing(treats: dict) -> tuple[int, int]:
-    cooldown = DAILY_COOLDOWN_TRUFFLE if "witch_hat_truffle" in treats else DAILY_COOLDOWN
+def daily_timing(treats: dict, gifts: dict | None = None) -> tuple[int, int]:
+    gifts = gifts or {}
+    cooldown = 15 * 3600 if "elf_hat" in gifts else (DAILY_COOLDOWN_TRUFFLE if "witch_hat_truffle" in treats else DAILY_COOLDOWN)
     window = DAILY_WINDOW_COCOA if "cauldron_cocoa" in treats else DAILY_WINDOW
     return cooldown, window
 
@@ -2246,7 +2454,8 @@ async def daily(interaction: discord.Interaction):
     member = interaction.user
     now = int(time.time())
     treats = db.get_treats(guild_id, member.id)
-    cooldown, window = daily_timing(treats)
+    gifts = db.get_gifts(guild_id, member.id)
+    cooldown, window = daily_timing(treats, gifts)
 
     last = int(db.get_flag(guild_id, member.id, "daily_last"))
     streak = int(db.get_flag(guild_id, member.id, "daily_streak"))
@@ -2273,6 +2482,9 @@ async def daily(interaction: discord.Interaction):
 
     new_streak = streak + 1 if (last and not broken) else 1
     mups, vups = daily_reward(new_streak)
+    if "frosted_candy_cane" in gifts and random.random() < 0.35:
+        mups *= 2
+        vups *= 2
 
     has_booster = any("CERTIFIED PAWBOOSTER" in r.name.upper() for r in member.roles)
     mult = (1.5 if has_booster else 1.0) * float(db.get_setting("global_curr_mult", "1.0")) * treat_currency_mult(treats)
@@ -2306,8 +2518,8 @@ async def revive_streak(interaction: discord.Interaction):
     member = interaction.user
     now = int(time.time())
     treats = db.get_treats(guild_id, member.id)
-
-    cooldown, window = daily_timing(treats)
+    gifts = db.get_gifts(guild_id, member.id)
+    cooldown, window = daily_timing(treats, gifts)
     last = int(db.get_flag(guild_id, member.id, "daily_last"))
     streak = int(db.get_flag(guild_id, member.id, "daily_streak"))
     if not last or streak <= 0 or now - last <= window:
@@ -2338,43 +2550,193 @@ async def revive_streak(interaction: discord.Interaction):
 
 
 # ======================================================================
-#  Inventory (treats and what they do)
+#  Christmas presents
+# ======================================================================
+PRESENT_REWARDS = {
+    "tiny_present": [("mups", 15), ("vups", 5), ("xp", 50), ("mups", 5), ("xp", 10)],
+    "present": [("mups", 25), ("vups", 15), ("xp", 120), ("mups", 10), ("xp", 60), ("xp", 45), ("mups", 75), ("xp", 20)],
+    "big_present": [("mups", 150), ("vups", 70), ("xp", 600), ("mups", 90), ("xp", 350), ("xp", 100), ("mups", 400), ("xp", 180)],
+}
+
+@client.tree.command(name="christmas_tree", description="See the Christmas Tree event progress")
+@app_commands.guild_only()
+async def christmas_tree(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=christmas_tree_embed(interaction.guild))
+
+@client.tree.command(name="open_present", description="Open a Tiny Present, Present or Big Present")
+@app_commands.describe(present="Which present to open")
+@app_commands.guild_only()
+async def open_present(interaction: discord.Interaction, present: str):
+    names = {"tiny": "tiny_present", "tiny present": "tiny_present", "present": "present", "big": "big_present", "big present": "big_present"}
+    key = names.get(present.lower().strip(), present.lower().strip().replace(" ", "_"))
+    if key not in PRESENT_REWARDS:
+        await interaction.response.send_message("Choose Tiny Present, Present, or Big Present.", ephemeral=True)
+        return
+    await open_present_for(interaction, key)
+
+@client.tree.command(name="presents", description="See and open your Christmas presents")
+@app_commands.guild_only()
+async def presents(interaction: discord.Interaction):
+    owned = db.get_gifts(interaction.guild.id, interaction.user.id)
+    view = PresentsView(interaction.user, owned)
+    lines = [f"**{gift_name(k)}** x{v}" for k, v in owned.items() if k in PRESENT_REWARDS] or ["No presents in your inventory yet."]
+    await interaction.response.send_message(
+        content=f"Your Christmas presents:\n{', '.join(lines[:4])}",
+        embed=discord.Embed(title="Christmas Presents", description="\n".join(lines[:12]) or "No presents yet.", colour=CREAM, footer="Use /open_present to open a specific present."),
+        view=view,
+        ephemeral=True,
+    )
+
+class PresentOpenButton(discord.ui.Button):
+    def __init__(self, label: str, key: str, style: discord.ButtonStyle):
+        super().__init__(label=label, style=style)
+        self.present_key = key
+
+    async def callback(self, interaction: discord.Interaction):
+        await open_present_for(interaction, self.present_key)
+
+class PresentsView(discord.ui.View):
+    def __init__(self, owner, owned: dict):
+        super().__init__(timeout=300)
+        self.owner = owner
+        self.owned = owned
+        self.build()
+
+    def build(self):
+        self.clear_items()
+        for key, label, style in (("tiny_present", "Open Tiny Present", discord.ButtonStyle.success), ("present", "Open Present", discord.ButtonStyle.primary), ("big_present", "Open Big Present", discord.ButtonStyle.danger)):
+            button = PresentOpenButton(label, key, style)
+            button.disabled = self.owned.get(key, 0) <= 0
+            self.add_item(button)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner.id:
+            await interaction.response.send_message("You can only open your own presents!", ephemeral=True)
+            return False
+        return True
+
+    async def on_error(self, interaction, error):
+        await interaction.response.send_message("This present view is no longer valid, please use /presents again.", ephemeral=True)
+
+async def open_present_for(interaction: discord.Interaction, key: str):
+    if not db.remove_gift(interaction.guild.id, interaction.user.id, key):
+        if interaction.response.is_done():
+            await interaction.followup.send(f"You no longer have a {gift_name(key)}.", ephemeral=True)
+        else:
+            await interaction.response.send_message(f"You no longer have a {gift_name(key)}.", ephemeral=True)
+        return
+    kind, amount = random.choice(PRESENT_REWARDS[key])
+    if kind == "mups": db.add_currency(interaction.guild.id, interaction.user.id, amount, 0)
+    elif kind == "vups": db.add_currency(interaction.guild.id, interaction.user.id, 0, amount)
+    else: await give_xp(interaction.user, amount)
+    text = f"🎁 **{interaction.user.display_name}** opened a **{gift_name(key)}** and received **+{amount} {kind.upper()}**!"
+    if interaction.response.is_done():
+        await interaction.channel.send(text)
+    else:
+        await interaction.response.send_message(text)
+
+async def announce_present(message_channel, guild_id: int, user: discord.Member, key: str, source_text: str):
+    owned = db.get_gifts(guild_id, user.id)
+    view = PresentsView(user, owned)
+    view.build()
+    embed = discord.Embed(
+        title="Christmas Present Unlocked!",
+        description=f"{user.mention}, you just got a **{gift_name(key)}**! Click below to open it, or use **/open_present**.\n\n*{source_text}*",
+        colour=CREAM,
+    )
+    embed.set_thumbnail(url=user.display_avatar.url)
+    try:
+        await message_channel.send(embed=embed, view=view)
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+
+# ======================================================================
+#  Inventory (Halloween and Christmas collections)
 # ======================================================================
 def treat_grid(names: list[str]) -> str:
-    """Treat names in rows of three."""
     if not names: return "Nothing here"
-    rows = [", ".join(names[i:i + 3]) for i in range(0, len(names), 3)]
-    return ",\n".join(rows)
+    return ",\n".join(", ".join(names[i:i + 3]) for i in range(0, len(names), 3))
 
 def build_buffs_embed() -> discord.Embed:
     lines = [f"**{name}**\n*{TREAT_INFO[key]}*" for key, name in TREATS]
     return discord.Embed(title="Treat Buffs", description="\n\n".join(lines)[:4000], colour=CREAM)
 
+def collection_embed(guild_id: int, user: discord.Member, collection: str) -> discord.Embed:
+    if collection == "christmas":
+        owned = db.get_gifts(guild_id, user.id)
+        rows = [f"{gift_name(k)} (x{v})" if v > 1 else gift_name(k) for k, v in owned.items()]
+        total = sum(owned.values())
+        maximum = len(GIFTS)
+        title = "Your Christmas 2026 Items!"
+    else:
+        owned = db.get_treats(guild_id, user.id)
+        rows = [f"{name} (x{owned[key]})" if owned[key] > 1 else name for key, name in TREATS if key in owned]
+        total = sum(owned.values())
+        maximum = len(TREATS)
+        title = "Your Halloween 2026 Items!"
+    return discord.Embed(title=title, description=f"{treat_grid(rows)}\n\n**{total}/{maximum}**", colour=CREAM)
+
+class GiftRemoveSelect(discord.ui.Select):
+    def __init__(self, view: "InventoryView"):
+        self.parent_view = view
+        owned = db.get_gifts(view.guild_id, view.user.id) if view.collection == "christmas" else db.get_treats(view.guild_id, view.user.id)
+        options = []
+        source = [(k, gift_name(k)) for k, _ in GIFTS] if view.collection == "christmas" else TREATS
+        for key, name in source:
+            if key in owned:
+                options.append(discord.SelectOption(label=name[:100], value=key, description=f"Owned: {owned[key]}"))
+        super().__init__(placeholder="Choose an item to delete...", options=options[:25], row=0)
+
+    async def callback(self, interaction: discord.Interaction):
+        key = self.values[0]
+        ok = db.remove_gift(interaction.guild.id, interaction.user.id, key) if self.parent_view.collection == "christmas" else db.remove_treat(interaction.guild.id, interaction.user.id, key)
+        self.parent_view.notice = f"Removed **{gift_name(key) if self.parent_view.collection == 'christmas' else TREAT_NAMES.get(key, key)}**." if ok else "That item is no longer in your inventory."
+        self.parent_view.build()
+        await interaction.response.edit_message(embed=self.parent_view.make_embed(), view=self.parent_view)
+
 class InventoryView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
+    def __init__(self, user: discord.Member | None = None, collection: str = "christmas"):
+        super().__init__(timeout=600)
+        self.user = user
+        self.collection = collection
+        self.guild_id = user.guild.id if user else GUILD_ID
+        self.notice = None
+        self.build()
 
-    @discord.ui.button(label="Treats Buffs", style=discord.ButtonStyle.primary, custom_id="inventory_buffs_button")
-    async def buffs(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_message(embed=build_buffs_embed(), ephemeral=True)
+    def build(self):
+        self.clear_items()
+        self.add_item(discord.ui.Button(label="Halloween 2026", style=discord.ButtonStyle.secondary, custom_id="inventory_halloween"))
+        self.children[-1].callback = self.halloween
+        self.add_item(discord.ui.Button(label="Christmas 2026", style=discord.ButtonStyle.primary, custom_id="inventory_christmas"))
+        self.children[-1].callback = self.christmas
+        if self.user:
+            owned = db.get_gifts(self.guild_id, self.user.id) if self.collection == "christmas" else db.get_treats(self.guild_id, self.user.id)
+            if owned:
+                self.add_item(GiftRemoveSelect(self))
 
-@client.tree.command(name="inventory", description="See your treat collection, or someone else's")
-@app_commands.describe(user="Whose inventory to show (leave empty for your own)")
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if self.user is None or interaction.user.id == self.user.id:
+            return True
+        await interaction.response.send_message("This inventory belongs to someone else.", ephemeral=True)
+        return False
+
+    async def halloween(self, interaction):
+        self.collection = "halloween"; self.notice = None; self.build(); await interaction.response.edit_message(embed=self.make_embed(), view=self)
+    async def christmas(self, interaction):
+        self.collection = "christmas"; self.notice = None; self.build(); await interaction.response.edit_message(embed=self.make_embed(), view=self)
+    def make_embed(self):
+        embed = collection_embed(self.guild_id, self.user, self.collection)
+        if self.notice: embed.description = self.notice + "\n\n" + embed.description
+        return embed
+
+@client.tree.command(name="inventory", description="Check your Halloween and Christmas items")
 @app_commands.guild_only()
-async def inventory(interaction: discord.Interaction, user: discord.Member | None = None):
-    target = user or interaction.user
-    if target.bot:
-        await interaction.response.send_message("Bots don't collect treats.", ephemeral=True)
-        return
-    owned = db.get_treats(interaction.guild.id, target.id)
-    owned_names = [f"{name} (x{owned[key]})" if owned[key] > 1 else name for key, name in TREATS if key in owned]
-
-    embed = discord.Embed(
-        title=f"{target.display_name}'s Inventory",
-        description=f"**Treats Owned -**\n{treat_grid(owned_names)}\n\n**{len(owned)}/{len(TREATS)}**",
-        colour=CREAM,
+async def inventory(interaction: discord.Interaction):
+    view = InventoryView(interaction.user, "christmas")
+    await interaction.response.send_message(
+        "Check your inventory items!\nYou can check all items you own\nAnd if you want, delete them!",
+        embed=view.make_embed(), view=view, ephemeral=True,
     )
-    await interaction.response.send_message(embed=embed, view=InventoryView())
 
 
 # ======================================================================
@@ -4788,7 +5150,7 @@ async def fishshop(interaction: discord.Interaction):
             e.add_field(name=f"Rod · {name}", value=f"**{price} Mups** · Max {mx} kg\nResilience {res}% · Luck {luck}% · Lure {lure}%\nSpecial · {rod_special_text(rod)}", inline=False)
         for bait in bpage:
             k, name, price, lure, luck, res, kg, uses, special = bait
-            e.add_field(name=f"Bait · {name}", value=f"**{price} Mups** · {uses} uses\nLure {lure}% · Luck {luck}% · Resilience {res}% · Weight +{kg} kg\nSpecial · {bait_special_text(bait)}", inline=False)
+            e.add_field(name=f"Bait · {name}", value=f"**{price} Mups** · 1 cast each\nLure {lure}% · Luck {luck}% · Resilience {res}% · Weight +{kg} kg\nSpecial · {bait_special_text(bait)}", inline=False)
         e.description += "\n*1 bait = 1 cast. Use /buybait <name> <amount> for bulk.*"
         return e
     def build_opts():

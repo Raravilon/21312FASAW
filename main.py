@@ -28,7 +28,7 @@ VERIFY_CHANNEL_ID = int(os.getenv("VERIFY_CHANNEL_ID", "1564405761105461379"))
 CALENDAR_CHANNEL_ID = int(os.getenv("CALENDAR_CHANNEL_ID", "1577395333397225604"))
 CHRISTMAS_TREE_CHANNEL_ID = int(os.getenv("CHRISTMAS_TREE_CHANNEL_ID", "1577404640054612038"))
 CHRISTMAS_START = int(os.getenv("CHRISTMAS_START", "0"))  # Unix timestamp; 0 means first bot start
-CHRISTMAS_END_DAY = 30
+CHRISTMAS_END_DAY = 25
 CHRISTMAS_MESSAGE_CHANNELS = {
     1564791988010881034, 1575154751723671682, 1564975923508416552,
     1564792076900507790, 1564803221417893991, 1567786844068778085,
@@ -837,6 +837,9 @@ GIFTS = [
     ("snowflake", "Snowflake"), ("frosted_candy_cane", "Frosted Candy Cane"),
     ("mittens", "Mittens"), ("tiny_present", "Tiny Present"),
     ("present", "Present"), ("big_present", "Big Present"),
+    ("sea_orb", "Sea Orb"), ("yapping_orb", "Yapping Orb"),
+    ("emojier_orb", "Emojier Orb"), ("rich_orb", "Rich Orb"),
+    ("cat_orb", "Cat Orb"), ("friendly_orb", "Friendly Orb"),
     ("holiday_sweater", "Holiday Sweater"), ("star_ornament", "Star Ornament"),
     ("elf_hat", "Elf Hat"), ("golden_bell", "Golden Bell"),
     ("north_star", "North Star"), ("maple_snowman", "Maple Snowman"),
@@ -852,6 +855,12 @@ GIFT_INFO = {
     "present": "Reply to someone to give them a Present.",
     "big_present": "Reply to someone to give them a Big Present.",
     "holiday_sweater": "+15 luck everywhere.",
+    "sea_orb": "A rare Sea Orb from fishing.",
+    "yapping_orb": "A Yapping Orb from chatting.",
+    "emojier_orb": "An Emojier Orb from emojis and reactions.",
+    "rich_orb": "A Rich Orb from shopping.",
+    "cat_orb": "A Cat Orb from making the bot meow.",
+    "friendly_orb": "A Friendly Orb from /hug or /pat.",
     "star_ornament": "Collect six different Orbs for its milestone rewards.",
     "elf_hat": "/daily cooldown becomes 15 hours.",
     "golden_bell": "+20% fishing and present luck for one week when activated.",
@@ -1758,16 +1767,140 @@ async def release_mute(guild: discord.Guild, user_id: int, notify: bool = True) 
             pass
     return True
 
-
 # ======================================================================
 #  Christmas event tasks and UI
 # ======================================================================
 def christmas_day(guild_id: int) -> int:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if now.month == 12:
+        return min(CHRISTMAS_END_DAY, max(1, now.day))
     started = int(db.get_event_state(guild_id, "christmas_started", "0") or 0)
     if not started:
         started = int(time.time())
         db.set_event_state(guild_id, "christmas_started", str(started))
-    return min(31, max(1, int((time.time() - started) // 86400) + 1))
+    return min(CHRISTMAS_END_DAY, max(1, int((time.time() - started) // 86400) + 1))
+
+async def refresh_christmas_tree(guild: discord.Guild):
+    channel = guild.get_channel(CHRISTMAS_TREE_CHANNEL_ID)
+    if channel is None:
+        return
+    message_id = db.get_event_state(guild.id, "tree_message", "0")
+    try:
+        if message_id:
+            message = await channel.fetch_message(int(message_id))
+            await message.edit(embed=christmas_tree_embed(guild))
+            return
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException, ValueError):
+        pass
+    try:
+        message = await channel.send(embed=christmas_tree_embed(guild))
+        db.set_event_state(guild.id, "tree_message", str(message.id))
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+
+
+CHRISTMAS_GIFT_ROLE_ID = 1577401592653553735
+CHRISTMAS_ORNAMENT_ROLE_ID = 1577401911911391332
+
+async def add_calendar_role(member: discord.Member, role_id: int):
+    role = member.guild.get_role(role_id)
+    if role is not None and role < member.guild.me.top_role and role not in member.roles:
+        try:
+            await member.add_roles(role, reason="Christmas calendar reward")
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+async def apply_calendar_boost(guild_id: int, user_id: int, kind: str, percent: float, seconds: int):
+    key = f"christmas_{kind}_boost"
+    end_key = "christmas_boost_end"
+    now = int(time.time())
+    old_end = int(db.get_flag(guild_id, user_id, end_key))
+    end = max(now, old_end) + seconds
+    old_value = float(db.get_flag(guild_id, user_id, key, 0.0))
+    db.set_flag(guild_id, user_id, key, old_value + percent)
+    db.set_flag(guild_id, user_id, end_key, end)
+
+ORNAMENT_ORBS = ("sea_orb", "yapping_orb", "emojier_orb", "rich_orb", "cat_orb", "friendly_orb")
+
+
+def grant_missing_orb(guild_id: int, user_id: int) -> str:
+    owned = db.get_gifts(guild_id, user_id)
+    missing = [key for key in ORNAMENT_ORBS if owned.get(key, 0) <= 0]
+    key = random.choice(missing or list(ORNAMENT_ORBS))
+    db.add_gift(guild_id, user_id, key)
+    return key
+
+
+def grant_missing_christmas_item(guild_id: int, user_id: int) -> str | None:
+    owned = db.get_gifts(guild_id, user_id)
+    candidates = [key for key, _ in GIFTS if key != "snowflake" and key not in owned]
+    if not candidates:
+        return None
+    key = random.choice(candidates)
+    db.add_gift(guild_id, user_id, key)
+    return key
+
+
+async def grant_calendar_reward(interaction: discord.Interaction, day: int) -> str:
+    gid, uid = interaction.guild.id, interaction.user.id
+    member = interaction.user
+    if day == 1:
+        db.add_currency(gid, uid, 5, 5); db.add_gift(gid, uid, "star_ornament"); await apply_calendar_boost(gid, uid, "xp", 0.50, 5 * 60)
+        return "+5 Mups, +5 Vups, a 50% XP boost for 5 minutes and a Star Ornament."
+    if day == 2:
+        db.add_gift(gid, uid, "snowflake", 25); return "+25 Snowflakes."
+    if day == 3:
+        db.add_currency(gid, uid, 10, 0); await give_xp(member, 10); return "+10 Mups and +10 XP."
+    if day == 4:
+        db.add_gift(gid, uid, "tiny_present"); return "A Tiny Present."
+    if day == 5:
+        db.add_gift(gid, uid, "snowflake", 50); await apply_calendar_boost(gid, uid, "xp", 0.25, 10 * 60); return "+50 Snowflakes and a 25% XP boost for 10 minutes."
+    if day == 6:
+        db.add_currency(gid, uid, 25, 10); return "+25 Mups and +10 Vups."
+    if day == 7:
+        db.add_gift(gid, uid, "sea_orb"); return "A Sea Orb."
+    if day == 8:
+        db.add_gift(gid, uid, "present"); return "A Present."
+    if day == 9:
+        db.add_gift(gid, uid, "snowflake", 100); return "+100 Snowflakes."
+    if day == 10:
+        db.add_currency(gid, uid, 250, 0); await apply_calendar_boost(gid, uid, "xp", 0.15, 10 * 60); return "+250 Mups and a 15% XP boost for 10 minutes."
+    if day == 11:
+        await give_xp(member, 50); return "+50 XP."
+    if day == 12:
+        db.add_gift(gid, uid, "tiny_present"); return "A Tiny Present."
+    if day == 13:
+        db.add_gift(gid, uid, "snowflake", 250); return "+250 Snowflakes."
+    if day == 14:
+        db.add_gift(gid, uid, "yapping_orb"); return "A Yapping Orb."
+    if day == 15:
+        db.add_currency(gid, uid, 500, 25); await apply_calendar_boost(gid, uid, "currency", 0.70, 15 * 60); _rod_give(gid, uid, "jollyjaw"); return "+500 Mups, +25 Vups, a 70% currency boost for 15 minutes and the JollyJaw Rod."
+    if day == 16:
+        db.add_gift(gid, uid, "present"); return "A Present."
+    if day == 17:
+        db.add_gift(gid, uid, "snowflake", 500); return "+500 Snowflakes."
+    if day == 18:
+        await give_xp(member, 150); return "+150 XP."
+    if day == 19:
+        db.add_gift(gid, uid, "emojier_orb"); return "An Emojier Orb."
+    if day == 20:
+        orb = grant_missing_orb(gid, uid); db.add_gift(gid, uid, "snowflake", 1000); await apply_calendar_boost(gid, uid, "xp", 0.20, 60 * 60); return f"+1,000 Snowflakes, a {gift_name(orb)} and a 20% XP boost for 1 hour."
+    if day == 21:
+        db.add_gift(gid, uid, "big_present"); return "A Big Present."
+    if day == 22:
+        db.add_currency(gid, uid, 1000, 100); return "+1,000 Mups and +100 Vups."
+    if day == 23:
+        db.add_gift(gid, uid, "cat_orb"); _bait_give(gid, uid, "jolly_crackers", 20); return "A Cat Orb and 20 Jolly Crackers."
+    if day == 24:
+        db.add_gift(gid, uid, "big_present"); db.add_gift(gid, uid, "snowflake", 5000); return "A Big Present and +5,000 Snowflakes."
+    orb = grant_missing_orb(gid, uid)
+    item = grant_missing_christmas_item(gid, uid)
+    db.add_currency(gid, uid, 5000, 1000); db.add_gift(gid, uid, "snowflake", 10000); _bait_give(gid, uid, "jolly_crackers", 100)
+    await add_calendar_role(member, CHRISTMAS_GIFT_ROLE_ID)
+    await apply_calendar_boost(gid, uid, "all", 0.15, 7 * 24 * 60 * 60)
+    extra = f"a {gift_name(item)}" if item else "500 Mups because the collection is complete"
+    return f"+5,000 Mups, +1,000 Vups, +10,000 Snowflakes, 100 Jolly Crackers, {gift_name(orb)}, {extra}, the Christmas Gifty role and a 15% XP/currency/luck boost for 7 days."
+
 
 def christmas_tree_embed(guild: discord.Guild) -> discord.Embed:
     xp = int(db.get_event_state(guild.id, "tree_xp", "0") or 0)
@@ -1801,12 +1934,12 @@ class CalendarView(discord.ui.View):
             await interaction.response.send_message("You already claimed today's reward!", ephemeral=True)
             return
         db.set_flag(interaction.guild.id, interaction.user.id, f"calendar_claim_{day}", 1)
-        special = {1: ("snowflake", 50), 5: ("snowflake", 50), 20: ("snowflake", 1000), 25: ("snowflake", 5000), 31: ("snowflake", 10000)}
-        key, amount = special.get(day, ("snowflake", 25))
-        db.add_gift(interaction.guild.id, interaction.user.id, key, amount)
-        await interaction.response.send_message(f"🎁 Day {day} reward claimed: **{amount} Snowflakes**!", ephemeral=True)
-        if key in PRESENT_REWARDS:
-            await announce_present(interaction.channel, interaction.guild.id, interaction.user, key, "SillyMass calendar reward.")
+        reward_text = await grant_calendar_reward(interaction, day)
+        await interaction.response.send_message(f"🎁 **Day {day}/{CHRISTMAS_END_DAY} claimed!**\n{reward_text}", ephemeral=True)
+        for key in ("tiny_present", "present", "big_present"):
+            if key in reward_text.lower().replace(" ", "_"):
+                await announce_present(interaction.channel, interaction.guild.id, interaction.user, key, "SillyMass calendar reward.")
+                break
 
 @tasks.loop(hours=1)
 async def christmas_calendar():
@@ -1822,18 +1955,10 @@ async def christmas_calendar():
         try:
             old = await channel.fetch_message(int(old_id)); await old.delete()
         except (discord.NotFound, discord.Forbidden, discord.HTTPException): pass
-    message = await channel.send(embed=discord.Embed(title="SillyMass calendar!", description=f"**Day: {day}/31**\n\nStart of SillyMass is here sillies!!\n\nCollect your gift clicking down below!", colour=CREAM), view=CalendarView())
+    message = await channel.send(embed=discord.Embed(title="SillyMass calendar!", description=f"**Day: {day}/{CHRISTMAS_END_DAY}**\n\nSillyMass is here, sillies!\n\nCollect today's gift by clicking the button below!", colour=CREAM), view=CalendarView())
     db.set_event_state(guild.id, "calendar_message", str(message.id))
     db.set_event_state(guild.id, "calendar_day", str(day))
-    tree_channel = guild.get_channel(CHRISTMAS_TREE_CHANNEL_ID)
-    if tree_channel is not None:
-        old_tree = db.get_event_state(guild.id, "tree_message", "0")
-        if old_tree:
-            try:
-                msg = await tree_channel.fetch_message(int(old_tree)); await msg.edit(embed=christmas_tree_embed(guild))
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException): pass
-        else:
-            msg = await tree_channel.send(embed=christmas_tree_embed(guild)); db.set_event_state(guild.id, "tree_message", str(msg.id))
+    await refresh_christmas_tree(guild)
 
 # ======================================================================
 #  Background tasks
@@ -2030,6 +2155,7 @@ async def on_message(message: discord.Message):
         db.add_gift(gid, member.id, "snowflake", 1)
         tree_xp = int(db.get_event_state(gid, "tree_xp", "0") or 0) + 1
         db.set_event_state(gid, "tree_xp", str(tree_xp))
+        await refresh_christmas_tree(message.guild)
         personal_xp = int(db.get_flag(gid, member.id, "christmas_xp")) + 1
         old_level = personal_xp - 1
         new_level = personal_xp
@@ -2102,8 +2228,11 @@ async def on_message(message: discord.Message):
         if "goober_jelly" in treats:
             level_bonus += data["messages"] * 0.001
 
-        # Global 2x XP (/event_2x_xp)
+        # Global 2x XP (/event_2x_xp) and active Christmas boosts.
         event_mult = float(db.get_setting("global_xp_mult", "1.0"))
+        christmas_boost_end = int(db.get_flag(gid, member.id, "christmas_boost_end"))
+        if now < christmas_boost_end:
+            event_mult *= 1.0 + float(db.get_flag(gid, member.id, "christmas_xp_boost")) + float(db.get_flag(gid, member.id, "christmas_all_boost"))
 
         # Treat buffs
         treat_xp = 1.0
@@ -2488,6 +2617,9 @@ async def daily(interaction: discord.Interaction):
 
     has_booster = any("CERTIFIED PAWBOOSTER" in r.name.upper() for r in member.roles)
     mult = (1.5 if has_booster else 1.0) * float(db.get_setting("global_curr_mult", "1.0")) * treat_currency_mult(treats)
+    christmas_boost_end = int(db.get_flag(guild_id, member.id, "christmas_boost_end"))
+    if now < christmas_boost_end:
+        mult *= 1.0 + float(db.get_flag(guild_id, member.id, "christmas_currency_boost")) + float(db.get_flag(guild_id, member.id, "christmas_all_boost"))
     mups, vups = round(mups * mult, 2), round(vups * mult, 2)
 
     # XP: 1 at first, +0.5 every 2 streak days. Halves are kept and paid out as whole XP.
@@ -4120,6 +4252,7 @@ FISH_RODS = [
  ("coralbranch", "Coralbranch Rod", 13000, 14800, 22, 115, 40, "rareweight"),
  ("eclipse", "Eclipse Rod", 16000, 21000, 30, 145, 45, "nightboss"),
  ("worldroot", "Worldroot Rod", 22000, 32000, 40, 170, 55, "relic"),
+("jollyjaw", "JollyJaw Rod", 9000, 0, 25, 140, 50, "jolly"),
 ]
 ROD_BY_KEY = {r[0]: r for r in FISH_RODS}
 # key, name, price(0=unbuyable/-1=catch only), lure, luck, res, kg, uses, special
@@ -4138,6 +4271,7 @@ FISH_BAITS = [
 ("goo", "Radioactive Goo", 925, 60, 55, 5, 0.2, 10, "radioactive"),
 ("starlight_dust", "Starlight Dust", 2150, 85, 70, 0, 0.05, 5, "starlight"),
 ("kraken_tentacle", "Kraken Tentacle Bit", 6000, 20, 210, 30, 15.0, 5, "cachalot"),
+("jolly_crackers", "Jolly Crackers", 0, 35, 40, 15, 0.05, 10, "christmas"),
 ]
 BAIT_BY_KEY = {b[0]: b for b in FISH_BAITS}
 # key, name, kind(trash/item/chest), price, kg

@@ -27,38 +27,58 @@ IDLE_LIMIT = 30 * 60               # paused / waiting this long = the match ends
 CLOSE_AFTER = 10 * 60              # finished match channels delete themselves
 
 START_BURGERS = 450
-BURGERS_PER_KILL = 25
 
 TOWERS = {
     "cannon":    {"name": "Cannon", "emoji": "CANNON", "fallback": "💣", "damage": 5, "cooldown": 1.0,
                   "hp": 20, "cost": 150, "price": 0, "freeze": 0.0},
     "cardboard": {"name": "Cardboard Box", "emoji": "Cardboardbox", "fallback": "📦", "damage": 0, "cooldown": 0.0,
                   "hp": 100, "cost": 200, "price": 300, "freeze": 0.0},
-    "ice":       {"name": "Ice Cannon", "emoji": "IceCannon", "fallback": "❄️", "damage": 1, "cooldown": 6.0,
-                  "hp": 20, "cost": 150, "price": 696969, "freeze": 3.0},
+    "double":    {"name": "Double Cannon", "emoji": "DoubleCannon", "fallback": "🔫", "damage": 5, "cooldown": 1.0,
+                  "shots": 2, "hp": 30, "cost": 300, "price": 500, "freeze": 0.0},
+    "ice":       {"name": "Ice Cannon", "emoji": "ice_cannon", "fallback": "❄️", "damage": 1, "cooldown": 6.0,
+                  "hp": 20, "cost": 150, "price": 600, "freeze": 3.0},
 }
 
 # speed = seconds needed to move one row; every new slime type gets its own values
 SLIMES = {
-    "classic": {"name": "Classic Slime", "emoji": "classic_slime", "fallback": "🟩",
-                "hp": 20, "speed": 2.5, "damage": 5, "attack_every": 1.0, "base_damage": 3},
+    "classic": {"name": "Classic Slime", "emoji": "classic_slime", "fallback": "🟩", "hp": 20, "speed": 2.5,
+                "damage": 3, "attack_every": 1.0, "base_damage": 3, "reward": 25, "freeze_immune": False},
+    "big": {"name": "Big Slime", "emoji": "Big_slime", "fallback": "🟢", "hp": 70, "speed": 3.5,
+            "damage": 8, "attack_every": 1.0, "base_damage": 8, "reward": 60, "freeze_immune": False},
+    "enchanted": {"name": "Enchanted Slime", "emoji": "Enchanted_Slime", "fallback": "🔷", "hp": 35, "speed": 1.8,
+                  "damage": 5, "attack_every": 1.0, "base_damage": 5, "reward": 45, "freeze_immune": True},
+    "mega": {"name": "Mega Cube", "emoji": "mega_cube", "fallback": "🟪", "hp": 600, "speed": 4.0,
+             "damage": 20, "attack_every": 1.0, "base_damage": 20, "reward": 300, "freeze_immune": False},
 }
+MEDIUM_BOSS_HP = 350
+BOSS_FREEZE = 0.5                  # freezing lasts half as long on the Mega Cube
+BOSS_CHILDREN = 3                  # Big Slimes that come out of a dying Mega Cube (not on Medium)
+ENDLESS_BOSS_EVERY = 10
+ENDLESS_BOSS_GROWTH = 0.5          # every next Endless boss has +50% of the first one's HP
 
+# big / enchanted: first wave they appear in.  growth: extra slime HP per wave after grow_after
 MODES = {
-    "easy":    {"name": "Easy", "waves": 10},
-    "endless": {"name": "Endless", "waves": None},
+    "easy":    {"name": "Easy", "waves": 10, "big": None, "enchanted": None, "growth": 0.0, "grow_after": 0,
+                "win_pancakes": 100, "win_xp": 100, "per_wave": 5},
+    "medium":  {"name": "Medium", "waves": 15, "big": 5, "enchanted": 9, "growth": 0.02, "grow_after": 8,
+                "win_pancakes": 250, "win_xp": 250, "per_wave": 8},
+    "hard":    {"name": "Hard", "waves": 20, "big": 4, "enchanted": 7, "growth": 0.04, "grow_after": 8,
+                "win_pancakes": 500, "win_xp": 500, "per_wave": 12},
+    "endless": {"name": "Endless", "waves": None, "big": 6, "enchanted": 10, "growth": 0.05, "grow_after": 10,
+                "win_pancakes": 0, "win_xp": 0, "per_wave": 8},
 }
-EASY_WIN_PANCAKES = 100
-PANCAKES_PER_WAVE = {"easy": 5, "endless": 8}      # easy: only paid on a loss
 XP_PER_WAVE = 30
-EASY_WIN_XP = 100
+
+REMOVE_TOOL = "remove_tool"        # stored next to the owned towers
+REMOVE_TOOL_PRICE = 100
+REMOVE_REFUND = 0.5                # share of the place cost you get back
 
 UPGRADES = {
-    # key: (title, icon, base value, step, base price, max level)
-    "hp":    ("Start Base Health", "💗", 25, 5, 100, 7),
-    "wave":  ("Burgers Per Wave", "🍔", 50, 25, 50, 7),
-    "limit": ("Tower Limit", "🔒", 7, 1, 125, 9),
-    "bag":   ("Tower Bag Limit", "🔒", 3, 1, 200, 5),
+    # key: (title, icon, base value, step, base price) - no max level, each level costs more
+    "hp":    ("Start Base Health", "💗", 25, 5, 80),
+    "wave":  ("Burgers Per Wave", "🍔", 50, 25, 40),
+    "limit": ("Tower Limit", "🔒", 10, 1, 100),
+    "bag":   ("Tower Bag Limit", "🔒", 3, 1, 160),
 }
 
 # exchange: key -> (label, pancake price, mups, vups). Robux are paid out by hand by Maple.
@@ -112,8 +132,23 @@ def owned_towers(gid, uid) -> list[str]:
     return [k for k in TOWERS if k in have]
 
 
+def has_remove_tool(gid, uid) -> bool:
+    return _db.conn.execute("SELECT 1 FROM tds_towers WHERE guild_id=? AND user_id=? AND tower=?",
+                            (gid, uid, REMOVE_TOOL)).fetchone() is not None
+
+
+def buy_remove_tool(gid, uid) -> str:
+    if has_remove_tool(gid, uid):
+        return "You already own the Remove Tool!"
+    if not spend_pancakes(gid, uid, REMOVE_TOOL_PRICE):
+        return f"Not enough Pancakes! You need {REMOVE_TOOL_PRICE}."
+    _db.conn.execute("INSERT INTO tds_towers (guild_id, user_id, tower) VALUES (?, ?, ?)", (gid, uid, REMOVE_TOOL))
+    _db.conn.commit()
+    return "You bought the **Remove Tool**!"
+
+
 def upgrade_value(key, level) -> int:
-    _, _, base, step, _, _ = UPGRADES[key]
+    _, _, base, step, _ = UPGRADES[key]
     return base + step * (level - 1)
 
 
@@ -137,8 +172,6 @@ def spend_pancakes(gid, uid, amount) -> bool:
 
 def buy_upgrade(gid, uid, key) -> str:
     level = player(gid, uid)[key]
-    if level >= UPGRADES[key][5]:
-        return "This upgrade is already maxed!"
     price = upgrade_price(key, level)
     if not spend_pancakes(gid, uid, price):
         return f"Not enough Pancakes! You need {price}."
@@ -205,15 +238,37 @@ class Engine:
         self.wave = 0
         self.cleared = 0
         self.in_wave = False
-        self.to_spawn = 0
+        self.queue: list[str] = []                          # slimes still to come this wave
         self.spawn_wait = 0.0
         self.result = None                                  # None / "win" / "loss"
 
-    def slime_hp(self, wave):
-        hp = SLIMES["classic"]["hp"]
-        if self.mode == "endless" and wave > 5:
-            hp = round(hp * 1.10 ** (wave - 5))
-        return hp
+    def slime_hp(self, kind, wave):
+        mode = MODES[self.mode]
+        if kind == "mega":
+            if self.mode == "medium":
+                return MEDIUM_BOSS_HP
+            if self.mode == "endless":
+                return round(SLIMES[kind]["hp"] * (1 + ENDLESS_BOSS_GROWTH * max(0, wave // ENDLESS_BOSS_EVERY - 1)))
+            return SLIMES[kind]["hp"]
+        return round(SLIMES[kind]["hp"] * (1 + mode["growth"]) ** max(0, wave - mode["grow_after"]))
+
+    def composition(self, wave) -> dict:
+        mode, total = MODES[self.mode], self.wave_size(wave)
+        counts = {}
+        for kind, most in (("big", 0.30), ("enchanted", 0.30)):
+            first = mode[kind]
+            if first and wave >= first:
+                share = min(most, 0.12 + 0.02 * (wave - first))
+                counts[kind] = max(1, int(total * share))
+        counts["classic"] = total - sum(counts.values())
+        if self.has_boss(wave):
+            counts["mega"] = 1
+        return counts
+
+    def has_boss(self, wave):
+        if self.mode == "endless":
+            return wave % ENDLESS_BOSS_EVERY == 0
+        return self.mode in ("medium", "hard") and wave == MODES[self.mode]["waves"]
 
     def wave_size(self, wave):
         return min(2 + wave, 30)
@@ -226,12 +281,36 @@ class Engine:
             return False
         self.wave += 1
         self.in_wave = True
-        self.to_spawn = self.wave_size(self.wave)
+        self.queue = [kind for kind, n in self.composition(self.wave).items() for _ in range(n)]
+        random.shuffle(self.queue)
+        self.queue.sort(key=lambda kind: kind != "mega")    # taken from the end: the boss comes last
         self.spawn_wait = 0.0
         return True
 
     def slime_at(self, col, row):
         return next((s for s in self.slimes if s.col == col and s.row == row), None)
+
+    def split(self, boss):
+        """Big Slimes appear around a dead boss; those without a free spot come from the top."""
+        hp = self.slime_hp("big", self.wave)
+        cols = [c for c in (boss.col, boss.col - 1, boss.col + 1) if 0 <= c < COLS]
+        placed = 0
+        for col in cols[:BOSS_CHILDREN]:
+            if not self.slime_at(col, boss.row) and (col, boss.row) not in self.towers:
+                child = Slime("big", col, hp)
+                child.row = boss.row
+                self.slimes.append(child)
+                placed += 1
+        self.queue += ["big"] * (BOSS_CHILDREN - placed)
+
+    def remove(self, col, row) -> int | None:
+        """Removes a tower and returns the refunded burgers (None if nothing is there)."""
+        tower = self.towers.pop((col, row), None)
+        if tower is None or self.result:
+            return None
+        refund = int(TOWERS[tower.key]["cost"] * REMOVE_REFUND)
+        self.burgers += refund
+        return refund
 
     def place(self, key, col, row) -> str | None:
         """Returns an error text, or None when the tower was placed."""
@@ -253,11 +332,11 @@ class Engine:
         changed = False
         # spawn
         self.spawn_wait -= dt
-        if self.to_spawn and self.spawn_wait <= 0:
+        if self.queue and self.spawn_wait <= 0:
             free = [c for c in range(COLS) if not self.slime_at(c, SPAWN_ROW)]
             if free:
-                self.slimes.append(Slime("classic", random.choice(free), self.slime_hp(self.wave)))
-                self.to_spawn -= 1
+                kind = self.queue.pop()
+                self.slimes.append(Slime(kind, random.choice(free), self.slime_hp(kind, self.wave)))
                 self.spawn_wait = self.spawn_gap(self.wave)
                 changed = True
         # towers shoot the closest slime above them
@@ -271,15 +350,17 @@ class Engine:
             targets = [s for s in self.slimes if s.col == col and s.row > row and s.hp > 0]
             if targets:
                 target = min(targets, key=lambda s: s.row)
-                target.hp -= spec["damage"]
-                if spec["freeze"]:
-                    target.frozen = spec["freeze"]
+                target.hp -= spec["damage"] * spec.get("shots", 1)
+                if spec["freeze"] and not SLIMES[target.kind]["freeze_immune"]:
+                    target.frozen = spec["freeze"] * (BOSS_FREEZE if target.kind == "mega" else 1)
                 tower.wait = spec["cooldown"]
                 changed = True
         dead = [s for s in self.slimes if s.hp <= 0]
         if dead:
             self.slimes = [s for s in self.slimes if s.hp > 0]
-            self.burgers += BURGERS_PER_KILL * len(dead)
+            self.burgers += sum(SLIMES[s.kind]["reward"] for s in dead)
+            for boss in [s for s in dead if s.kind == "mega" and self.mode != "medium"]:
+                self.split(boss)
         # slimes move / attack (lowest first, so a queue moves smoothly)
         for s in sorted(self.slimes, key=lambda s: s.row):
             spec = SLIMES[s.kind]
@@ -311,7 +392,7 @@ class Engine:
         if self.base_hp <= 0:
             self.result, self.in_wave = "loss", False
             return True
-        if not self.to_spawn and not self.slimes:
+        if not self.queue and not self.slimes:
             self.in_wave = False
             self.cleared = self.wave
             self.burgers += self.per_wave
@@ -323,8 +404,8 @@ class Engine:
     def rewards(self):
         """(pancakes, xp)"""
         if self.result == "win":
-            return EASY_WIN_PANCAKES, XP_PER_WAVE * self.cleared + EASY_WIN_XP
-        return PANCAKES_PER_WAVE[self.mode] * self.cleared, XP_PER_WAVE * self.cleared
+            return MODES[self.mode]["win_pancakes"], XP_PER_WAVE * self.cleared + MODES[self.mode]["win_xp"]
+        return MODES[self.mode]["per_wave"] * self.cleared, XP_PER_WAVE * self.cleared
 
 
 # ----------------------------------------------------------------------
@@ -357,7 +438,7 @@ def match_embed(guild, game) -> discord.Embed:
     embed = discord.Embed(title=f"Niko's Slime Defense · {MODES[e.mode]['name']} · x{game.speed}", description=text, colour=COLOUR)
     if e.slimes:
         ordered = sorted(e.slimes, key=lambda s: s.row)
-        parts = [f"`{s.col + 1}{ROW_NAMES[s.row]}` {s.hp}/{s.max_hp}{' 🧊' if s.frozen > 0 else ''}" for s in ordered[:12]]
+        parts = [f"`{s.col + 1}{ROW_NAMES[s.row]}` {slime_icon(guild, s.kind)} {s.hp}/{s.max_hp}{' 🧊' if s.frozen > 0 else ''}" for s in ordered[:12]]
         if len(ordered) > 12:
             parts.append(f"+{len(ordered) - 12} more")
         embed.add_field(name=f"{slime_icon(guild, 'classic')} Slime HP", value=" · ".join(parts), inline=False)
@@ -368,10 +449,12 @@ def match_embed(guild, game) -> discord.Embed:
     if game.paused:
         status = "⏸️ Paused"
     elif e.in_wave:
-        status = f"Wave in progress, {e.to_spawn} slimes still coming"
+        status = f"Wave in progress, {len(e.queue)} slimes still coming"
     else:
         next_wave = e.wave + 1
-        status = f"Build, then press Start wave. Next: {e.wave_size(next_wave)} slimes with {e.slime_hp(next_wave)} HP"
+        coming = ", ".join(f"{n}x {SLIMES[k]['name']} ({e.slime_hp(k, next_wave)} HP)"
+                           for k, n in e.composition(next_wave).items() if n)
+        status = f"Build, then press Start wave. Next: {coming}"
     embed.set_footer(text=status)
     return embed
 
@@ -534,6 +617,8 @@ class MatchView(OwnedView):
         super().__init__(game.member.id, timeout=None)
         self.game = game
         button(self, "Place tower", self.place, discord.ButtonStyle.success)
+        if has_remove_tool(*game.key):
+            button(self, "Remove tower", self.remove, disabled=not game.engine.towers)
         button(self, "Start wave", self.start, discord.ButtonStyle.primary, disabled=game.engine.in_wave or game.paused)
         button(self, "Pause", self.pause, disabled=game.paused)
         button(self, "End match", self.end, discord.ButtonStyle.danger)
@@ -543,6 +628,13 @@ class MatchView(OwnedView):
             await i.response.send_message("The match is over.", ephemeral=True); return
         self.game.last_action = time.time()
         view = PickTowerView(self.game)
+        await i.response.send_message(view.text(), view=view, ephemeral=True)
+
+    async def remove(self, i):
+        if self.game.over or not self.game.engine.towers:
+            await i.response.send_message("There is nothing to remove.", ephemeral=True); return
+        self.game.last_action = time.time()
+        view = RemoveView(self.game)
         await i.response.send_message(view.text(), view=view, ephemeral=True)
 
     async def start(self, i):
@@ -600,6 +692,40 @@ class QuitView(OwnedView):
         except discord.HTTPException: pass
         if self.game.pause_message is None:      # keep a manual pause as it was
             await self.game.set_paused(False)
+
+
+class RemoveView(OwnedView):
+    """Pick one of the placed towers to remove (a menu holds 25, so there can be two)."""
+
+    def __init__(self, game):
+        super().__init__(game.member.id, timeout=180)
+        self.game = game
+        placed = sorted(game.engine.towers.items(), key=lambda item: (item[0][1], item[0][0]))
+        for n in range(0, len(placed), 25):
+            menu = discord.ui.Select(placeholder="Pick a tower to remove" + (" (more)" if n else ""), options=[
+                discord.SelectOption(label=f"{c + 1}{ROW_NAMES[r]} {TOWERS[t.key]['name']}", value=f"{c}:{r}",
+                                     description=f"HP {t.hp} · refund {int(TOWERS[t.key]['cost'] * REMOVE_REFUND)} burgers")
+                for (c, r), t in placed[n:n + 25]])
+            menu.callback = self.pick(menu)
+            self.add_item(menu)
+
+    def text(self, note=""):
+        g = self.game.guild
+        return (f"{note}\n" if note else "") + f"{burger(g)} **{self.game.engine.burgers}**\n**Which tower do you want to remove?**"
+
+    def pick(self, menu):
+        async def callback(i):
+            col, row = map(int, menu.values[0].split(":"))
+            refund = None if self.game.over else self.game.engine.remove(col, row)
+            note = "⚠️ That tower is already gone." if refund is None else f"✅ Removed **{col + 1}{ROW_NAMES[row]}**, +{refund} burgers."
+            if self.game.over or not self.game.engine.towers:
+                await i.response.edit_message(content=note, view=None)
+            else:
+                view = RemoveView(self.game)
+                await i.response.edit_message(content=view.text(note), view=view)
+            self.game.last_action = time.time()
+            await self.game.render()
+        return callback
 
 
 class PickTowerView(OwnedView):
@@ -770,11 +896,11 @@ def shop_embed(guild, uid) -> discord.Embed:
         if key == "wave":
             icon = burger(guild)
         text += f"\n**{title} [Lv.{level}]**\n"
-        if level >= UPGRADES[key][5]:
-            text += f"*{icon} {upgrade_value(key, level)} (MAX)*\n"
-        else:
-            text += (f"*Upgrade: {icon} {upgrade_value(key, level)} -> {icon} {upgrade_value(key, level + 1)}*\n"
-                     f"Price: {upgrade_price(key, level)} Pancakes {pancake(guild)}\n")
+        text += (f"*Upgrade: {icon} {upgrade_value(key, level)} -> {icon} {upgrade_value(key, level + 1)}*\n"
+                 f"Price: {upgrade_price(key, level)} Pancakes {pancake(guild)}\n")
+    owned = " ✅ Owned" if has_remove_tool(guild.id, uid) else ""
+    text += (f"\n**Remove Tool**{owned}\n*Adds a Remove tower button to your matches "
+             f"({int(REMOVE_REFUND * 100)}% burgers back)*\nPrice: {REMOVE_TOOL_PRICE} Pancakes {pancake(guild)}\n")
     text += f"\nYour Pancakes: **{data['pancakes']}** {pancake(guild)}"
     return discord.Embed(description=f"## Niko's Pancake Shop! {niko(guild)}\n" + text, colour=COLOUR)
 
@@ -782,9 +908,9 @@ def shop_embed(guild, uid) -> discord.Embed:
 class ShopView(OwnedView):
     def __init__(self, guild, uid):
         super().__init__(uid)
-        data = player(guild.id, uid)
         for n, (key, up) in enumerate(UPGRADES.items()):
-            button(self, up[0], self.buy(key), discord.ButtonStyle.success, row=n // 2, disabled=data[key] >= up[5])
+            button(self, up[0], self.buy(key), discord.ButtonStyle.success, row=n // 2)
+        button(self, "Remove Tool", self.tool, discord.ButtonStyle.success, row=2, disabled=has_remove_tool(guild.id, uid))
         button(self, "Tower shop", self.towers, discord.ButtonStyle.primary, row=2)
 
     def buy(self, key):
@@ -793,6 +919,11 @@ class ShopView(OwnedView):
             await i.response.edit_message(content=note, embed=shop_embed(i.guild, i.user.id),
                                           view=ShopView(i.guild, i.user.id))
         return callback
+
+    async def tool(self, i):
+        note = buy_remove_tool(i.guild.id, i.user.id)
+        await i.response.edit_message(content=note, embed=shop_embed(i.guild, i.user.id),
+                                      view=ShopView(i.guild, i.user.id))
 
     async def towers(self, i):
         await i.response.edit_message(content=None, embed=tower_shop_embed(i.guild, i.user.id, 0),
@@ -814,16 +945,15 @@ def tower_shop_embed(guild, uid, page) -> discord.Embed:
         t = TOWERS[key]
         text += f"\n{tower_icon(guild, key)} **{t['name']}**\n"
         if t["damage"]:
-            text += f"⚔️ Damage: {t['damage']}\n⌛ Cooldown: {t['cooldown']:g}s (at x1 speed)\n"
+            shots = f" x{t['shots']}" if "shots" in t else ""
+            text += f"⚔️ Damage: {t['damage']}{shots}\n⌛ Cooldown: {t['cooldown']:g}s (at x1 speed)\n"
         text += f"❤️ HP: {t['hp']}\n{burger(guild)} Place: {t['cost']}\n"
         if t["freeze"]:
-            text += f"✨ Spec: freezes an enemy for {t['freeze']:g}s (at x1 speed)\n"
+            text += f"✨ Spec: freezes an enemy for {t['freeze']:g}s (at x1 speed), not Enchanted Slimes\n"
         if key == "cannon":
             text += "Price: **Free** (Starter Tower)"
         else:
             text += f"Price: {t['price']} Pancakes {pancake(guild)}"
-            if key == "ice":
-                text += " *(test price while we're working on the tower)*"
         text += " ✅ Owned\n" if key in owned else "\n"
     text += f"\nYour Pancakes: **{player(guild.id, uid)['pancakes']}** {pancake(guild)}"
     return discord.Embed(description=f"## Niko's Tower Bag! {niko(guild)}\n" + text, colour=COLOUR)
@@ -927,8 +1057,8 @@ def hub_embed(guild) -> discord.Embed:
             "**ABOUT --**\n"
             "*NSD (Niko's Slime Defense) is a wave defense minigame where you defend your base "
             "against evil slimes! You can buy new towers and upgrades which will increase your chances to win! "
-            "Currently there are only 2 modes: ENDLESS / EASY. You can play both! "
-            "Classic modes such as EASY give you a bigger reward after completion!*\n\n"
+            "Currently there are 4 modes: EASY / MEDIUM / HARD / ENDLESS. You can play all of them! "
+            "Classic modes (Easy, Medium, Hard) give you a bigger reward after completion!*\n\n"
             "**Click the buttons below to start a game, open the shop or more!**")
     # custom emojis don't render in embed titles reliably, so the heading lives in the description
     heading = f"## {slime_icon(guild, 'classic')} NIKO'S SLIME DEFENSE {niko(guild)}\n\n"

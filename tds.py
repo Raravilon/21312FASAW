@@ -90,6 +90,17 @@ EXCHANGE = {
 
 COLOUR = 0xF2B866
 
+# news block under the hub message: change both when something new is released
+UPDATE_TIME = 1796417820           # unix time, Discord shows it as "2 days ago"
+UPDATE_NOTES = [
+    "New: Niko's Guide (enemies, towers, modes)",
+    "Medium & Hard modes",
+    "Enchanted Slime & Big Slime [Boss]",
+    "Double Cannon & Ice Cannon",
+    "Remove Tool",
+    "Upgrades 20% cheaper",
+]
+
 _client = None
 _db = None
 _give_xp = None
@@ -1027,6 +1038,73 @@ class ExchangeView(OwnedView):
         return callback
 
 
+# ---------------- guide ----------------
+GUIDE_TABS = {"play": "How to play", "enemies": "Enemies", "towers": "Towers", "modes": "Modes"}
+
+
+def guide_embed(guild, tab) -> discord.Embed:
+    parts = []
+    if tab == "play":
+        parts.append("1. Press **START A GAME**, pick a mode, towers and speed\n"
+                     "2. **Place tower**: tower -> column -> row\n"
+                     "3. Press **Start wave**\n"
+                     "4. Towers shoot **up** their column. Don't let slimes reach the BASE!\n"
+                     "5. **Pause** stops the battle, you can still build")
+    elif tab == "enemies":
+        for key, slime in SLIMES.items():
+            icon = slime_icon(guild, key)
+            boss = " (BOSS)" if key == "mega" else ""
+            text = f"{icon} **{slime['name']}{boss}** {icon}\nHealth: {slime['hp']}"
+            if key == "mega":
+                text += f" *({MEDIUM_BOSS_HP} on Medium, grows in Endless)*"
+            text += f"\nSpeed: {slime['speed']:g}s per row\nDamage: {slime['damage']}"
+            if slime["freeze_immune"]:
+                text += "\n✨ *Can't be frozen!*"
+            if key == "mega":
+                text += f"\n✨ *Splits into {BOSS_CHILDREN} Big Slimes (not on Medium). Freezing lasts half as long*"
+            parts.append(text)
+        parts.append("*Health is the starting value, it grows in later waves.*")
+    elif tab == "towers":
+        for key, tower in TOWERS.items():
+            icon = tower_icon(guild, key)
+            text = f"{icon} **{tower['name']}** {icon}\n"
+            if tower["damage"]:
+                shots = f" x{tower['shots']}" if "shots" in tower else ""
+                text += f"Damage: {tower['damage']}{shots}\nCooldown: {tower['cooldown']:g}s\n"
+            text += f"Health: {tower['hp']}\nPlace$: {tower['cost']}"
+            if tower["freeze"]:
+                text += f"\n✨ *Freezes an enemy for {tower['freeze']:g}s*"
+            if not tower["damage"]:
+                text += "\n✨ *Blocks slimes*"
+            parts.append(text)
+    else:
+        for key, mode in MODES.items():
+            if mode["waves"]:
+                boss = ", boss at the end" if key in ("medium", "hard") else ""
+                parts.append(f"**{mode['name']}**\n{mode['waves']} waves{boss}\n"
+                             f"Reward: {mode['win_pancakes']} {pancake(guild)} for a win")
+            else:
+                parts.append(f"**{mode['name']}**\nNever ends, boss every {ENDLESS_BOSS_EVERY} waves\n"
+                             f"Reward: {mode['per_wave']} {pancake(guild)} per cleared wave")
+    if tab in ("enemies", "towers"):
+        parts.append("*Times are for speed x1.*")
+    heading = f"## 📖 Niko's Guide: {GUIDE_TABS[tab]} {niko(guild)}\n"
+    return discord.Embed(description=heading + "\n\n".join(parts), colour=COLOUR)
+
+
+class GuideView(OwnedView):
+    def __init__(self, uid, tab="play"):
+        super().__init__(uid, timeout=600)
+        for key, label in GUIDE_TABS.items():
+            style = discord.ButtonStyle.primary if key == tab else discord.ButtonStyle.secondary
+            button(self, label, self.show(key), style)
+
+    def show(self, tab):
+        async def callback(i):
+            await i.response.edit_message(embed=guide_embed(i.guild, tab), view=GuideView(self.owner_id, tab))
+        return callback
+
+
 # ---------------- hub ----------------
 class HubView(discord.ui.View):
     def __init__(self):
@@ -1034,6 +1112,7 @@ class HubView(discord.ui.View):
         button(self, "START A GAME", self.start, discord.ButtonStyle.success, custom_id="nsd_start")
         button(self, "NIKO'S SHOP", self.shop, discord.ButtonStyle.primary, custom_id="nsd_shop")
         button(self, "PANCAKES INTO MUPS", self.exchange, custom_id="nsd_exchange")
+        button(self, "GUIDE", self.guide, custom_id="nsd_guide", row=1, emoji="📖")
 
     async def start(self, i):
         game = GAMES.get((i.guild.id, i.user.id))
@@ -1046,6 +1125,9 @@ class HubView(discord.ui.View):
         if (i.guild.id, i.user.id) in GAMES:
             await i.response.send_message("The shop is closed while you're in a match!", ephemeral=True); return
         await i.response.send_message(embed=shop_embed(i.guild, i.user.id), view=ShopView(i.guild, i.user.id), ephemeral=True)
+
+    async def guide(self, i):
+        await i.response.send_message(embed=guide_embed(i.guild, "play"), view=GuideView(i.user.id), ephemeral=True)
 
     async def exchange(self, i):
         await i.response.send_message(embed=ExchangeView.embed(i.guild, i.user.id), view=ExchangeView(i.user.id), ephemeral=True)
@@ -1062,7 +1144,8 @@ def hub_embed(guild) -> discord.Embed:
             "**Click the buttons below to start a game, open the shop or more!**")
     # custom emojis don't render in embed titles reliably, so the heading lives in the description
     heading = f"## {slime_icon(guild, 'classic')} NIKO'S SLIME DEFENSE {niko(guild)}\n\n"
-    return discord.Embed(description=heading + text, colour=COLOUR)
+    news = f"\n\n**Update** | <t:{UPDATE_TIME}:R> | --\n" + "\n".join(UPDATE_NOTES)
+    return discord.Embed(description=heading + text + news, colour=COLOUR)
 
 
 _ready_once = False

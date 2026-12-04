@@ -59,11 +59,11 @@ UPGRADES = {
     "bag":   ("Tower Bag Limit", "🔒", 3, 1, 200, 5),
 }
 
-# exchange: key -> (label, pancake price, mups, vups). Robux are paid out by hand by admins.
+# exchange: key -> (label, pancake price, mups, vups). Robux are paid out by hand by Maple.
 EXCHANGE = {
-    "mups":  ("5 Mups", 100, 5, 0),
-    "vups":  ("2 Vups", 100, 0, 2),
-    "robux": ("1 Robux (an admin pays it out)", 1000, 0, 0),
+    "mups":  ("150 Mups", 100, 150, 0),
+    "vups":  ("15 Vups", 100, 0, 15),
+    "robux": ("5 Robux (MAPLE PAYS YOU)", 10000, 0, 0),
 }
 
 COLOUR = 0xF2B866
@@ -765,7 +765,7 @@ def shop_embed(guild, uid) -> discord.Embed:
             text += (f"*Upgrade: {icon} {upgrade_value(key, level)} -> {icon} {upgrade_value(key, level + 1)}*\n"
                      f"Price: {upgrade_price(key, level)} Pancakes {pancake(guild)}\n")
     text += f"\nYour Pancakes: **{data['pancakes']}** {pancake(guild)}"
-    return discord.Embed(title=f"Niko's Pancake Shop! {niko(guild)}", description=text, colour=COLOUR)
+    return discord.Embed(description=f"## Niko's Pancake Shop! {niko(guild)}\n" + text, colour=COLOUR)
 
 
 class ShopView(OwnedView):
@@ -815,7 +815,7 @@ def tower_shop_embed(guild, uid, page) -> discord.Embed:
                 text += " *(test price while we're working on the tower)*"
         text += " ✅ Owned\n" if key in owned else "\n"
     text += f"\nYour Pancakes: **{player(guild.id, uid)['pancakes']}** {pancake(guild)}"
-    return discord.Embed(title=f"Niko's Tower Bag! {niko(guild)}", description=text, colour=COLOUR)
+    return discord.Embed(description=f"## Niko's Tower Bag! {niko(guild)}\n" + text, colour=COLOUR)
 
 
 class TowerShopView(OwnedView):
@@ -858,30 +858,31 @@ class ExchangeView(OwnedView):
             button(self, f"{price} Pancakes → {label.split(' (')[0]}", self.swap(key), discord.ButtonStyle.success)
 
     @staticmethod
-    def text(guild, uid, note=""):
+    def embed(guild, uid, note=""):
         lines = [f"{pancake(guild)} Your Pancakes: **{player(guild.id, uid)['pancakes']}**"]
         lines += [f"• {price} Pancakes → {label}" for label, price, _, _ in EXCHANGE.values()]
-        return (note + "\n" if note else "") + "\n".join(lines)
+        text = "\n".join(lines) + (f"\n\n{note}" if note else "")
+        return discord.Embed(description=f"## Pancake Exchange {niko(guild)}\n" + text, colour=COLOUR)
 
     def swap(self, key):
         async def callback(i):
             label, price, mups, vups = EXCHANGE[key]
             gid, uid = i.guild.id, i.user.id
             if not spend_pancakes(gid, uid, price):
-                await i.response.edit_message(content=self.text(i.guild, uid, "⚠️ Not enough Pancakes!"), view=self); return
+                await i.response.edit_message(embed=self.embed(i.guild, uid, "⚠️ Not enough Pancakes!"), view=self); return
             if key == "robux":
                 await i.response.defer()
                 sent = await _mod_log(i.guild, "NSD: Robux request",
-                                      f"{i.user.mention} (`{uid}`) exchanged {price} Pancakes for 1 Robux. Please pay it out.")
+                                      f"{i.user.mention} (`{uid}`) exchanged {price} Pancakes for 5 Robux. Maple, please pay it out.")
                 if sent is False:
                     add_pancakes(gid, uid, price)
                     note = "⚠️ I couldn't reach the admins, your Pancakes were returned."
                 else:
-                    note = "✅ Request sent! An admin will pay out your Robux."
-                await i.edit_original_response(content=self.text(i.guild, uid, note), view=self)
+                    note = "✅ Request sent! Maple will pay you your Robux."
+                await i.edit_original_response(embed=self.embed(i.guild, uid, note), view=self)
                 return
             _db.add_currency(gid, uid, mups, vups)
-            await i.response.edit_message(content=self.text(i.guild, uid, f"✅ You got **{label}**!"), view=self)
+            await i.response.edit_message(embed=self.embed(i.guild, uid, f"✅ You got **{label}**!"), view=self)
         return callback
 
 
@@ -906,12 +907,11 @@ class HubView(discord.ui.View):
         await i.response.send_message(embed=shop_embed(i.guild, i.user.id), view=ShopView(i.guild, i.user.id), ephemeral=True)
 
     async def exchange(self, i):
-        await i.response.send_message(ExchangeView.text(i.guild, i.user.id), view=ExchangeView(i.user.id), ephemeral=True)
+        await i.response.send_message(embed=ExchangeView.embed(i.guild, i.user.id), view=ExchangeView(i.user.id), ephemeral=True)
 
 
-def hub_text(guild) -> str:
-    return (f"## {slime_icon(guild, 'classic')} NIKO'S SLIME DEFENSE {niko(guild)}\n\n"
-            "There you can play in the TDS minigame!!!\n"
+def hub_embed(guild) -> discord.Embed:
+    text = ("There you can play in the TDS minigame!!!\n"
             "All pancakes you earn you can exchange into Mups / Vups / Robux\n\n"
             "**ABOUT --**\n"
             "*NSD (Niko's Slime Defense) is a wave defense minigame where you defend your base "
@@ -919,6 +919,9 @@ def hub_text(guild) -> str:
             "Currently there are only 2 modes: ENDLESS / EASY. You can play both! "
             "Classic modes such as EASY give you a bigger reward after completion!*\n\n"
             "**Click the buttons below to start a game, open the shop or more!**")
+    # custom emojis don't render in embed titles reliably, so the heading lives in the description
+    heading = f"## {slime_icon(guild, 'classic')} NIKO'S SLIME DEFENSE {niko(guild)}\n\n"
+    return discord.Embed(description=heading + text, colour=COLOUR)
 
 
 _ready_once = False
@@ -956,11 +959,11 @@ async def on_ready(guild):
         if old:
             try:
                 message = await hub.fetch_message(old)
-                await message.edit(content=hub_text(guild), view=HubView())
+                await message.edit(content=None, embed=hub_embed(guild), view=HubView())
                 return
             except discord.NotFound:
                 pass
-        message = await hub.send(hub_text(guild), view=HubView())
+        message = await hub.send(embed=hub_embed(guild), view=HubView())
         _db.set_setting("nsd_hub_message", str(message.id))
     except discord.HTTPException as error:
         print(f"TDS hub message failed: {error!r}")

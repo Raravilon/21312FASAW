@@ -20,7 +20,9 @@ ROW_NAMES = "ABCDEF"
 SPAWN_ROW = ROWS - 1               # F: slimes appear here, no towers allowed
 
 TICK = 0.5                         # seconds per game step
-RENDER_EVERY = 1.5                 # seconds between message edits (Discord rate limits)
+RENDER_EVERY = 1.1                 # seconds between message edits (Discord rate limits)
+SPEEDS = (1, 2, 3, 4)              # picked before a match; balance is the same on every speed
+DEFAULT_SPEED = 2
 IDLE_LIMIT = 30 * 60               # paused / waiting this long = the match ends
 CLOSE_AFTER = 10 * 60              # finished match channels delete themselves
 
@@ -352,7 +354,7 @@ def match_embed(guild, game) -> discord.Embed:
     text = draw_board(guild, e)
     text += (f"\n💗 **{e.base_hp}**  |  WAVE **{wave_label(e)}**  |  {burger(guild)} **{e.burgers}**"
              f"  |  🔒 {len(e.towers)}/{e.tower_limit}")
-    embed = discord.Embed(title=f"Niko's Slime Defense · {MODES[e.mode]['name']}", description=text, colour=COLOUR)
+    embed = discord.Embed(title=f"Niko's Slime Defense · {MODES[e.mode]['name']} · x{game.speed}", description=text, colour=COLOUR)
     if e.slimes:
         ordered = sorted(e.slimes, key=lambda s: s.row)
         parts = [f"`{s.col + 1}{ROW_NAMES[s.row]}` {s.hp}/{s.max_hp}{' 🧊' if s.frozen > 0 else ''}" for s in ordered[:12]]
@@ -378,7 +380,8 @@ def match_embed(guild, game) -> discord.Embed:
 #  One running match
 # ----------------------------------------------------------------------
 class Game:
-    def __init__(self, member, channel, engine):
+    def __init__(self, member, channel, engine, speed=DEFAULT_SPEED):
+        self.speed = speed
         self.member, self.guild, self.channel, self.engine = member, member.guild, channel, engine
         self.paused = False
         self.message = None
@@ -411,7 +414,7 @@ class Game:
         last_render = 0.0
         try:
             while not self.over:
-                await asyncio.sleep(TICK)
+                await asyncio.sleep(TICK / self.speed)
                 if self.over:
                     return
                 if self.message is None or self.guild.get_channel(self.channel.id) is None:
@@ -674,6 +677,7 @@ class StartView(OwnedView):
         self.bag = upgrade_value("bag", player(gid, uid)["bag"])
         self.mode = "easy"
         self.towers = ["cannon"]
+        self.speed = DEFAULT_SPEED
         self.build()
 
     def build(self):
@@ -696,13 +700,20 @@ class StartView(OwnedView):
             self.towers = list(towers.values); self.build()
             await i.response.edit_message(content=self.text(), view=self)
 
-        mode.callback, towers.callback = mode_cb, towers_cb
-        self.add_item(mode); self.add_item(towers)
-        button(self, "Confirm and start", self.confirm, discord.ButtonStyle.success, row=2)
+        speed = discord.ui.Select(placeholder="Pick a game speed", row=2, options=[
+            discord.SelectOption(label=f"Speed x{n}", value=str(n), default=n == self.speed) for n in SPEEDS])
+
+        async def speed_cb(i):
+            self.speed = int(speed.values[0]); self.build()
+            await i.response.edit_message(content=self.text(), view=self)
+
+        mode.callback, towers.callback, speed.callback = mode_cb, towers_cb, speed_cb
+        self.add_item(mode); self.add_item(towers); self.add_item(speed)
+        button(self, "Confirm and start", self.confirm, discord.ButtonStyle.success, row=3)
 
     def text(self):
         names = ", ".join(TOWERS[k]["name"] for k in self.towers)
-        return (f"**New match**\nMode: **{MODES[self.mode]['name']}**\n"
+        return (f"**New match**\nMode: **{MODES[self.mode]['name']}**\nSpeed: **x{self.speed}**\n"
                 f"Tower bag ({len(self.towers)}/{self.bag}): **{names}**")
 
     async def confirm(self, i):
@@ -714,7 +725,7 @@ class StartView(OwnedView):
             self.stop()
             await i.response.edit_message(content="Creating your match...", view=None)
             try:
-                game = await start_game(i.user, self.mode, self.towers)
+                game = await start_game(i.user, self.mode, self.towers, self.speed)
             except (discord.HTTPException, RuntimeError) as error:
                 print(f"TDS could not start a match: {error!r}")
                 await i.edit_original_response(content="I couldn't create your match channel. Please tell an admin!")
@@ -724,7 +735,7 @@ class StartView(OwnedView):
             STARTING.discard(key)
 
 
-async def start_game(member, mode, loadout) -> Game:
+async def start_game(member, mode, loadout, speed=DEFAULT_SPEED) -> Game:
     guild = member.guild
     category = guild.get_channel(MATCH_CATEGORY_ID)
     if category is None:
@@ -739,7 +750,7 @@ async def start_game(member, mode, loadout) -> Game:
     _db.conn.execute("INSERT OR IGNORE INTO tds_channels (channel_id) VALUES (?)", (channel.id,))
     _db.conn.commit()
     ups = player(guild.id, member.id)
-    game = Game(member, channel, Engine(mode, loadout, ups))
+    game = Game(member, channel, Engine(mode, loadout, ups), speed)
     try:
         game.message = await channel.send(content=member.mention, embed=match_embed(guild, game), view=MatchView(game))
     except discord.HTTPException:
@@ -803,10 +814,10 @@ def tower_shop_embed(guild, uid, page) -> discord.Embed:
         t = TOWERS[key]
         text += f"\n{tower_icon(guild, key)} **{t['name']}**\n"
         if t["damage"]:
-            text += f"⚔️ Damage: {t['damage']}\n⌛ Cooldown: {t['cooldown']:g}s\n"
+            text += f"⚔️ Damage: {t['damage']}\n⌛ Cooldown: {t['cooldown']:g}s (at x1 speed)\n"
         text += f"❤️ HP: {t['hp']}\n{burger(guild)} Place: {t['cost']}\n"
         if t["freeze"]:
-            text += f"✨ Spec: freezes an enemy for {t['freeze']:g}s\n"
+            text += f"✨ Spec: freezes an enemy for {t['freeze']:g}s (at x1 speed)\n"
         if key == "cannon":
             text += "Price: **Free** (Starter Tower)"
         else:

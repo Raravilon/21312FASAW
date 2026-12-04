@@ -99,6 +99,7 @@ UPDATE_NOTES = [
     "Double Cannon & Ice Cannon",
     "Remove Tool",
     "Upgrades 20% cheaper",
+    "Match history: look back at every wave",
 ]
 
 _client = None
@@ -120,6 +121,8 @@ def setup(client, db, give_xp, find_emoji, mod_log):
     c.execute("CREATE TABLE IF NOT EXISTS tds_towers (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, "
               "tower TEXT NOT NULL, PRIMARY KEY (guild_id, user_id, tower))")
     c.execute("CREATE TABLE IF NOT EXISTS tds_channels (channel_id INTEGER PRIMARY KEY)")
+    c.execute("CREATE TABLE IF NOT EXISTS tds_history (message_id INTEGER NOT NULL, page INTEGER NOT NULL, "
+              "wave INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY (message_id, page))")
     c.commit()
 
 
@@ -236,6 +239,20 @@ class Slime:
         self.frozen = 0.0
 
 
+class Snapshot:
+    """How the field looked at the end of one wave (used by the match history)."""
+
+    def __init__(self, e):
+        self.wave, self.base_hp = e.wave, e.base_hp
+        self.towers = {spot: Tower(t.key) for spot, t in e.towers.items()}
+        self.slimes = [Slime(s.kind, s.col, s.hp) for s in e.slimes]
+        for copy, original in zip(self.slimes, e.slimes):
+            copy.row = original.row
+
+    def slime_at(self, col, row):
+        return next((s for s in self.slimes if s.col == col and s.row == row), None)
+
+
 class Engine:
     def __init__(self, mode, loadout, upgrades):
         self.mode = mode
@@ -252,6 +269,7 @@ class Engine:
         self.queue: list[str] = []                          # slimes still to come this wave
         self.spawn_wait = 0.0
         self.result = None                                  # None / "win" / "loss"
+        self.history: list[Snapshot] = []                   # one per played wave
 
     def slime_hp(self, kind, wave):
         mode = MODES[self.mode]
@@ -402,11 +420,13 @@ class Engine:
         # end of wave / match
         if self.base_hp <= 0:
             self.result, self.in_wave = "loss", False
+            self.history.append(Snapshot(self))
             return True
         if not self.queue and not self.slimes:
             self.in_wave = False
             self.cleared = self.wave
             self.burgers += self.per_wave
+            self.history.append(Snapshot(self))
             if MODES[self.mode]["waves"] == self.wave:
                 self.result = "win"
             return True
@@ -550,6 +570,8 @@ class Game:
         self.over = True                                 # set before any await: rewards are paid once
         e = self.engine
         if forced and not e.result:
+            if e.in_wave or not e.history:                # quit in the middle of a wave (or before the first)
+                e.history.append(Snapshot(e))
             e.result, e.in_wave = "loss", False
         GAMES.pop(self.key, None)
         pancakes, xp = e.rewards()
@@ -577,10 +599,20 @@ class Game:
         log = g.get_channel(LOG_CHANNEL_ID)
         if log:
             loadout = "\n".join(f"{tower_icon(g, k)} {TOWERS[k]['name']}" for k in e.loadout)
-            entry = discord.Embed(title=f"{coin(g)} {title} {coin(g)}", colour=COLOUR,
-                                  description=f"{draw_board(g, e)}\n\n{self.member.mention}'s game\n{summary}\n\n**Loadout:**\n{loadout}")
-            try: await log.send(embed=entry, allowed_mentions=discord.AllowedMentions.none())
-            except discord.HTTPException as error: print(f"TDS log failed: {error!r}")
+            footer = f"{summary}\n\n**Loadout:**\n{loadout}"
+            pages = [(snap.wave, f"{draw_board(g, snap)}\n💗 **{snap.base_hp}**  |  "
+                                 f"{'WAVE **%d**' % snap.wave if snap.wave else '**Before wave 1**'}"
+                                 f"\n\n{self.member.mention}'s game\n{footer}") for snap in e.history]
+            last = len(pages) - 1                          # the last wave is shown first
+            entry = history_embed(f"{coin(g)} {title} {coin(g)}", pages[last][1], last, len(pages))
+            try:
+                message = await log.send(embed=entry, view=HistoryView(last, len(pages)),
+                                         allowed_mentions=discord.AllowedMentions.none())
+                _db.conn.executemany("INSERT OR REPLACE INTO tds_history (message_id, page, wave, text) VALUES (?, ?, ?, ?)",
+                                     [(message.id, n, wave, text) for n, (wave, text) in enumerate(pages)])
+                _db.conn.commit()
+            except discord.HTTPException as error:
+                print(f"TDS log failed: {error!r}")
         asyncio.create_task(close_channel(self.channel, CLOSE_AFTER))
 
 
@@ -1038,6 +1070,40 @@ class ExchangeView(OwnedView):
         return callback
 
 
+# ---------------- match history ----------------
+def history_embed(title, text, page, total) -> discord.Embed:
+    embed = discord.Embed(title=title, description=text, colour=COLOUR)
+    embed.set_footer(text=f"Page {page + 1}/{total}")
+    return embed
+
+
+class HistoryView(discord.ui.View):
+    """Wave Back / Wave Forward under a match log. Keeps working after a restart."""
+
+    def __init__(self, page=None, total=None):
+        super().__init__(timeout=None)
+        button(self, "Wave Back", self.move(-1), custom_id="nsd_wave_back", emoji="◀️",
+               disabled=page is not None and page <= 0)
+        button(self, "Wave Forward", self.move(1), custom_id="nsd_wave_forward", emoji="▶️",
+               disabled=page is not None and page >= total - 1)
+
+    def move(self, step):
+        async def callback(i):
+            rows = _db.conn.execute("SELECT text FROM tds_history WHERE message_id=? ORDER BY page",
+                                    (i.message.id,)).fetchall()
+            if not rows or not i.message.embeds:
+                await i.response.send_message("The history of this match is gone.", ephemeral=True); return
+            old = i.message.embeds[0]
+            try:
+                page = int(old.footer.text.split()[1].split("/")[0]) - 1
+            except (AttributeError, IndexError, ValueError):
+                page = len(rows) - 1
+            page = max(0, min(len(rows) - 1, page + step))
+            await i.response.edit_message(embed=history_embed(old.title, rows[page][0], page, len(rows)),
+                                          view=HistoryView(page, len(rows)))
+        return callback
+
+
 # ---------------- guide ----------------
 GUIDE_TABS = {"play": "How to play", "enemies": "Enemies", "towers": "Towers", "modes": "Modes"}
 
@@ -1156,6 +1222,7 @@ async def on_ready(guild):
     if _ready_once:                       # on_ready can fire again after a reconnect
         return
     _ready_once = True
+    _client.add_view(HistoryView())
     # matches do not survive a restart: remove their leftover channels
     for (channel_id,) in _db.conn.execute("SELECT channel_id FROM tds_channels").fetchall():
         channel = guild.get_channel(channel_id)

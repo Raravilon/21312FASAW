@@ -16,6 +16,8 @@ import discord
 from discord import app_commands
 from discord.ext import tasks
 
+import tds
+
 # ======================================================================
 #  Settings
 # ======================================================================
@@ -371,6 +373,11 @@ class Database:
             (guild_id, user_id),
         )
 
+    def calendar_currency_mult(self, guild_id: int, user_id: int) -> float:
+        if time.time() >= self.get_flag(guild_id, user_id, "christmas_boost_end"):
+            return 1.0
+        return 1.0 + self.get_flag(guild_id, user_id, "christmas_currency_boost") + self.get_flag(guild_id, user_id, "christmas_all_boost")
+
     # ----- flags -----
     def get_flag(self, guild_id: int, user_id: int, key: str, default: float = 0.0) -> float:
         row = self.conn.execute(
@@ -400,7 +407,7 @@ class Database:
         cycles_new = new_xp_messages // MESSAGES_PER_MUPS
 
         global_curr = float(self.get_setting("global_curr_mult", "1.0"))
-        mups_gain = round((cycles_new - cycles_old) * MUPS_REWARD * booster_mult * global_curr, 2)
+        mups_gain = round((cycles_new - cycles_old) * MUPS_REWARD * booster_mult * global_curr * self.calendar_currency_mult(guild_id, user_id), 2)
 
         self.conn.execute(
             "UPDATE users SET messages = messages + 1, pings = pings + ?, xp = xp + ?, "
@@ -434,7 +441,7 @@ class Database:
         new_seconds = old_seconds + seconds
         global_curr = float(self.get_setting("global_curr_mult", "1.0"))
 
-        vups_gain = round((new_seconds // VOICE_SECONDS_PER_VUPS - old_seconds // VOICE_SECONDS_PER_VUPS) * VUPS_REWARD * booster_mult * global_curr, 2)
+        vups_gain = round((new_seconds // VOICE_SECONDS_PER_VUPS - old_seconds // VOICE_SECONDS_PER_VUPS) * VUPS_REWARD * booster_mult * global_curr * self.calendar_currency_mult(guild_id, user_id), 2)
 
         self.conn.execute(
             "UPDATE users SET voice_seconds = ?, vups = ROUND(vups + ?, 2) "
@@ -1546,6 +1553,7 @@ class SillyBot(discord.Client):
         self.add_view(ApplicationsView())
         self.add_view(CalendarView())
         self.add_view(TreeView())
+        self.add_view(tds.HubView())
         christmas_calendar.start()
         voice_tracker.start()
         voice_cleanup.start()
@@ -1561,6 +1569,7 @@ class SillyBot(discord.Client):
         guild = self.get_guild(GUILD_ID)
         if guild is not None:
             await refresh_christmas_tree(guild, force=True)
+            await tds.on_ready(guild)
 
 client = SillyBot()
 
@@ -1819,6 +1828,9 @@ async def apply_calendar_boost(guild_id: int, user_id: int, kind: str, percent: 
     end_key = "christmas_boost_end"
     now = int(time.time())
     old_end = int(db.get_flag(guild_id, user_id, end_key))
+    if old_end <= now:
+        for old_kind in ("xp", "currency", "all"):
+            db.set_flag(guild_id, user_id, f"christmas_{old_kind}_boost", 0.0)
     end = max(now, old_end) + seconds
     old_value = float(db.get_flag(guild_id, user_id, key, 0.0))
     db.set_flag(guild_id, user_id, key, old_value + percent)
@@ -4261,6 +4273,8 @@ def fish_roll(gid, uid):
     if "holiday_sweater" in xgifts: luck_tot += 15
     if time.time() < db.get_flag(gid, uid, "bell_end"): luck_tot += 20
     luck_tot += tree_fish_luck(gid)
+    if time.time() < db.get_flag(gid, uid, "christmas_boost_end"):
+        luck_tot += db.get_flag(gid, uid, "christmas_all_boost") * 100
     if spec == "jolly" and "north_star" in xgifts: luck_tot += 40
     xmas_open = (spec == "jolly") or (bait_key == "jolly_crackers")
     xmas_mult = 1.0
@@ -5213,6 +5227,9 @@ async def fishshop(interaction: discord.Interaction):
         return opts
     v = discord.ui.View(timeout=300)
     sel = discord.ui.Select(placeholder="Choose what to buy...", options=build_opts(), min_values=1, max_values=1)
+    async def sel_cb(i):
+        await i.response.defer()
+    sel.callback = sel_cb
     v.add_item(sel)
     async def buy_cb(i):
         if i.user.id != interaction.user.id:
@@ -5395,11 +5412,12 @@ async def trade(interaction: discord.Interaction, user: discord.Member):
         if not vv or vv == "none": return True
         k = vv[2:]
         if vv[0] == "f":
-            r = db.conn.execute("SELECT count FROM fish_caught WHERE guild_id=? AND user_id=? AND fish_key=?", (gid, giver, k)).fetchone()
+            r = db.conn.execute("SELECT count,best_kg FROM fish_caught WHERE guild_id=? AND user_id=? AND fish_key=?", (gid, giver, k)).fetchone()
             if not r or r[0] < 1: return False
+            best = r[1]
             db.conn.execute("UPDATE fish_caught SET count=count-1 WHERE guild_id=? AND user_id=? AND fish_key=?", (gid, giver, k))
             db.conn.execute("DELETE FROM fish_caught WHERE guild_id=? AND user_id=? AND fish_key=? AND count<=0", (gid, giver, k))
-            db.fish_add(gid, getter, k, 0.1)
+            db.fish_add(gid, getter, k, best)
         else:
             r = db.conn.execute("SELECT count FROM fish_baits WHERE guild_id=? AND user_id=? AND bait_key=?", (gid, giver, k)).fetchone()
             if not r or r[0] < 1: return False
@@ -5408,6 +5426,17 @@ async def trade(interaction: discord.Interaction, user: discord.Member):
             db.conn.execute("INSERT OR IGNORE INTO fish_baits (guild_id,user_id,bait_key,count) VALUES (?,?,?,0)", (gid, getter, k))
             db.conn.execute("UPDATE fish_baits SET count=count+1 WHERE guild_id=? AND user_id=? AND bait_key=?", (gid, getter, k))
         db.conn.commit()
+        return True
+    def _has(uid, vv):
+        if not vv or vv == "none": return True
+        table, column = ("fish_caught", "fish_key") if vv[0] == "f" else ("fish_baits", "bait_key")
+        r = db.conn.execute(f"SELECT count FROM {table} WHERE guild_id=? AND user_id=? AND {column}=?", (gid, uid, vv[2:])).fetchone()
+        return bool(r) and r[0] >= 1
+    async def _swap():
+        offers = ((a.id, b.id, st["af"]), (a.id, b.id, st["ab"]), (b.id, a.id, st["bf"]), (b.id, a.id, st["bb"]))
+        if not all(_has(giver, vv) for giver, _, vv in offers): return False   # check everything first
+        for giver, getter, vv in offers:
+            await _mv(giver, getter, vv)
         return True
     sa = discord.ui.Select(placeholder=f"{a.display_name}: fish...", options=_of(a.id))
     ssa = discord.ui.Select(placeholder=f"{a.display_name}: bait...", options=_ob(a.id))
@@ -5433,14 +5462,14 @@ async def trade(interaction: discord.Interaction, user: discord.Member):
         if i.user.id != a.id: return
         st["aok"] = True
         if st["aok"] and st["bok"]:
-            ok = await _mv(a.id, b.id, st["af"]) and await _mv(a.id, b.id, st["ab"]) and await _mv(b.id, a.id, st["bf"]) and await _mv(b.id, a.id, st["bb"])
+            ok = await _swap()
             await i.response.edit_message(content="Trade done!" if ok else "Trade failed: item missing.", embed=None, view=None); v.stop()
         else: await _rf(i)
     async def _okb(i):
         if i.user.id != b.id: return
         st["bok"] = True
         if st["aok"] and st["bok"]:
-            ok = await _mv(a.id, b.id, st["af"]) and await _mv(a.id, b.id, st["ab"]) and await _mv(b.id, a.id, st["bf"]) and await _mv(b.id, a.id, st["bb"])
+            ok = await _swap()
             await i.response.edit_message(content="Trade done!" if ok else "Trade failed: item missing.", embed=None, view=None); v.stop()
         else: await _rf(i)
     async def _no(i):
@@ -5482,6 +5511,16 @@ async def tree_donate(interaction: discord.Interaction, amount: app_commands.Ran
     if new_level > old_level:
         text += f"\n🎄 The tree reached **level {new_level}**!"
     await interaction.response.send_message(text)
+
+async def tds_notify(guild: discord.Guild, title: str, description: str) -> bool:
+    """Sends a TDS request to the moderators. False if there is nowhere to send it."""
+    channel = get_mod_log_channel(guild)
+    if channel is None: return False
+    try: await channel.send(embed=discord.Embed(title=title, description=description, colour=PINK))
+    except (discord.Forbidden, discord.HTTPException): return False
+    return True
+
+tds.setup(client, db, give_xp, find_emoji, tds_notify)
 
 if not TOKEN:
     raise SystemExit("DISCORD_TOKEN environment variable is not set")

@@ -3,6 +3,7 @@
 main.py connects it with tds.setup(...), tds.HubView() and tds.on_ready(guild).
 """
 import asyncio
+import datetime
 import random
 import time
 
@@ -15,9 +16,23 @@ HUB_CHANNEL_ID = 1578199981511151696
 MATCH_CATEGORY_ID = 1575154632173297825
 LOG_CHANNEL_ID = 1578202884430897187
 
-COLS, ROWS = 7, 6                  # columns 1-7, rows A (bottom) .. F (top)
-ROW_NAMES = "ABCDEF"
-SPAWN_ROW = ROWS - 1               # F: slimes appear here, no towers allowed
+COLS = 7                           # columns 1-7
+ROW_LETTERS = "ABCDEFGHIJKLMNOP"   # grass rows, A is next to the base
+# Every map has dirt rows on top (slimes walk there and appear in the top one, no towers) and grass rows below.
+# reward = multiplier for the pancakes and XP you get after a match.
+MAPS = {
+    "easy":   {"name": "Easy Map",   "dirt": 2, "grass": 9, "reward": 0.75},
+    "medium": {"name": "Medium Map", "dirt": 2, "grass": 7, "reward": 1.0},
+    "hard":   {"name": "Hard Map",   "dirt": 2, "grass": 5, "reward": 1.5},
+}
+DEFAULT_MAP = "medium"
+DIRT_LABEL = "- Inactive (Dirt)"
+
+# Endless Leaderboard: only matches on this map count (None = every map counts)
+LEADERBOARD_MAP = "hard"
+# the weekly winner gets the reward tower of that week, the list repeats
+REWARD_ROTATION = ["tree"]
+GOLDEN_CHANCE = 0.03               # chance that a Classic Slime spawns as a Golden Slime
 
 TICK = 0.5                         # seconds per game step
 RENDER_EVERY = 1.1                 # seconds between message edits (Discord rate limits)
@@ -32,11 +47,27 @@ TOWERS = {
     "cannon":    {"name": "Cannon", "emoji": "CANNON", "fallback": "💣", "damage": 5, "cooldown": 1.0,
                   "hp": 20, "cost": 150, "price": 0, "freeze": 0.0},
     "cardboard": {"name": "Cardboard Box", "emoji": "Cardboardbox", "fallback": "📦", "damage": 0, "cooldown": 0.0,
-                  "hp": 100, "cost": 200, "price": 300, "freeze": 0.0},
+                  "hp": 100, "cost": 200, "price": 300, "freeze": 0.0, "blocks": True},
     "double":    {"name": "Double Cannon", "emoji": "DoubleCannon", "fallback": "🔫", "damage": 5, "cooldown": 1.0,
                   "shots": 2, "hp": 30, "cost": 300, "price": 500, "freeze": 0.0},
     "ice":       {"name": "Ice Cannon", "emoji": "ice_cannon", "fallback": "❄️", "damage": 1, "cooldown": 6.0,
-                  "hp": 20, "cost": 150, "price": 600, "freeze": 3.0},
+                  "hp": 20, "cost": 150, "price": 500, "freeze": 3.0},
+    "festive":   {"name": "Festive Box", "emoji": "Festive_Box", "fallback": "🎁", "damage": 0, "cooldown": 0.0,
+                  "hp": 50, "cost": 400, "price": 600, "freeze": 0.0, "blocks": True,
+                  "explode": {"damage": 40, "push": 1}},
+    "syrup":     {"name": "Syrup Trap", "emoji": "syrup_trap", "fallback": "🍯", "damage": 0, "cooldown": 0.0,
+                  "hp": 1, "cost": 500, "price": 925, "freeze": 0.0,
+                  "trap": {"kill_hp": 500, "boss_damage": 300}},
+    "triple":    {"name": "Triple Cannon", "emoji": "Triple_cannon", "fallback": "🟠", "damage": 10, "cooldown": 4.0,
+                  "shots": 3, "pierce": 3, "hp": 30, "cost": 800, "price": 1200, "freeze": 0.0},
+    # weekly reward (not sold): the Endless Leaderboard winner gets it
+    "tree":      {"name": "Christmas Tree", "emoji": "Christmas_Tree", "fallback": "🎄", "damage": 0, "cooldown": 0.0,
+                  "hp": 60, "cost": 550, "price": 0, "freeze": 0.0, "reward": True,
+                  "gift": {"every": 6.0, "burgers": 35},
+                  "star": {"every": 20.0, "max_hp": 1000, "share": 0.4}},
+    # made by the Christmas Tree, never in a bag or a shop
+    "star":      {"name": "Star", "emoji": "Star_block", "fallback": "⭐", "damage": 0, "cooldown": 0.0,
+                  "hp": 1, "cost": 0, "price": 0, "freeze": 0.0, "hidden": True, "blocks": True},
 }
 
 # speed = seconds needed to move one row; every new slime type gets its own values
@@ -49,6 +80,8 @@ SLIMES = {
                   "damage": 5, "attack_every": 1.0, "base_damage": 5, "reward": 45, "freeze_immune": True},
     "mega": {"name": "Mega Cube", "emoji": "mega_cube", "fallback": "🟪", "hp": 600, "speed": 4.0,
              "damage": 20, "attack_every": 1.0, "base_damage": 20, "reward": 300, "freeze_immune": False},
+    "golden": {"name": "Golden Slime", "emoji": "Gold_slime", "fallback": "🟨", "hp": 60, "speed": 1.5,
+               "damage": 3, "attack_every": 1.0, "base_damage": 3, "reward": 250, "freeze_immune": False},
 }
 MEDIUM_BOSS_HP = 350
 BOSS_FREEZE = 0.5                  # freezing lasts half as long on the Mega Cube
@@ -71,6 +104,8 @@ XP_PER_WAVE = 30
 
 REMOVE_TOOL = "remove_tool"        # stored next to the owned towers
 REMOVE_TOOL_PRICE = 100
+BAIT_TOOL = "golden_bait"          # stored next to the owned towers, once per match
+BAIT_PRICE = 50
 REMOVE_REFUND = 0.5                # share of the place cost you get back
 
 UPGRADES = {
@@ -91,15 +126,14 @@ EXCHANGE = {
 COLOUR = 0xF2B866
 
 # news block under the hub message: change both when something new is released
-UPDATE_TIME = 1796417820           # unix time, Discord shows it as "2 days ago"
+UPDATE_TIME = 1796427273           # unix time, Discord shows it as "2 days ago"
 UPDATE_NOTES = [
-    "New: Niko's Guide (enemies, towers, modes)",
-    "Medium & Hard modes",
-    "Enchanted Slime & Big Slime [Boss]",
-    "Double Cannon & Ice Cannon",
-    "Remove Tool",
-    "Upgrades 20% cheaper",
-    "Match history: look back at every wave",
+    "Maps: Easy / Medium / Hard, each changes your reward",
+    "Endless Leaderboard: weekly + All Time, the weekly winner gets a reward tower",
+    "New towers: Festive Box, Syrup Trap, Triple Cannon",
+    "Golden Slime & Golden Bait",
+    "Ice Cannon is cheaper (500 Pancakes)",
+    "Fixed matches that froze",
 ]
 
 _client = None
@@ -123,6 +157,9 @@ def setup(client, db, give_xp, find_emoji, mod_log):
     c.execute("CREATE TABLE IF NOT EXISTS tds_channels (channel_id INTEGER PRIMARY KEY)")
     c.execute("CREATE TABLE IF NOT EXISTS tds_history (message_id INTEGER NOT NULL, page INTEGER NOT NULL, "
               "wave INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY (message_id, page))")
+    c.execute("CREATE TABLE IF NOT EXISTS tds_endless (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, "
+              "scope TEXT NOT NULL, best INTEGER NOT NULL, at INTEGER NOT NULL, "
+              "PRIMARY KEY (guild_id, user_id, scope))")
     c.commit()
 
 
@@ -161,6 +198,21 @@ def buy_remove_tool(gid, uid) -> str:
     return "You bought the **Remove Tool**!"
 
 
+def has_bait(gid, uid) -> bool:
+    return _db.conn.execute("SELECT 1 FROM tds_towers WHERE guild_id=? AND user_id=? AND tower=?",
+                            (gid, uid, BAIT_TOOL)).fetchone() is not None
+
+
+def buy_bait(gid, uid) -> str:
+    if has_bait(gid, uid):
+        return "You already own the Golden Bait!"
+    if not spend_pancakes(gid, uid, BAIT_PRICE):
+        return f"Not enough Pancakes! You need {BAIT_PRICE}."
+    _db.conn.execute("INSERT INTO tds_towers (guild_id, user_id, tower) VALUES (?, ?, ?)", (gid, uid, BAIT_TOOL))
+    _db.conn.commit()
+    return "You bought the **Golden Bait**!"
+
+
 def upgrade_value(key, level) -> int:
     _, _, base, step, _ = UPGRADES[key]
     return base + step * (level - 1)
@@ -195,6 +247,8 @@ def buy_upgrade(gid, uid, key) -> str:
 
 
 def buy_tower(gid, uid, key) -> str:
+    if TOWERS[key].get("reward") or TOWERS[key].get("hidden"):
+        return "This tower can't be bought!"
     if key in owned_towers(gid, uid):
         return "You already own this tower!"
     if not spend_pancakes(gid, uid, TOWERS[key]["price"]):
@@ -202,6 +256,63 @@ def buy_tower(gid, uid, key) -> str:
     _db.conn.execute("INSERT OR IGNORE INTO tds_towers (guild_id, user_id, tower) VALUES (?, ?, ?)", (gid, uid, key))
     _db.conn.commit()
     return f"You bought **{TOWERS[key]['name']}**!"
+
+
+# ----------------------------------------------------------------------
+#  Endless Leaderboard (weeks are Monday 00:00 UTC to Monday 00:00 UTC)
+# ----------------------------------------------------------------------
+def _now_utc() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def week_key(moment=None) -> str:
+    year, week, _ = (moment or _now_utc()).isocalendar()
+    return f"{year}-W{week:02d}"
+
+
+def previous_week_key() -> str:
+    return week_key(_now_utc() - datetime.timedelta(days=7))
+
+
+def next_reset() -> int:
+    now = _now_utc()
+    monday = (now + datetime.timedelta(days=7 - now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    return int(monday.timestamp())
+
+
+def reward_for_week(key) -> str:
+    return REWARD_ROTATION[int(key.split("-W")[1]) % len(REWARD_ROTATION)]
+
+
+def record_endless(gid, uid, waves):
+    """Keeps the best wave of a player, for this week and for all time (equal waves: the earlier one wins)."""
+    now = int(time.time() * 1000)                       # milliseconds, so ties are decided exactly
+    for scope in (week_key(), "all"):
+        row = _db.conn.execute("SELECT best FROM tds_endless WHERE guild_id=? AND user_id=? AND scope=?",
+                               (gid, uid, scope)).fetchone()
+        if row is None:
+            _db.conn.execute("INSERT INTO tds_endless (guild_id, user_id, scope, best, at) VALUES (?, ?, ?, ?, ?)",
+                             (gid, uid, scope, waves, now))
+        elif waves > row[0]:
+            _db.conn.execute("UPDATE tds_endless SET best=?, at=? WHERE guild_id=? AND user_id=? AND scope=?",
+                             (waves, now, gid, uid, scope))
+    _db.conn.commit()
+
+
+def leaderboard(gid, scope, limit=10) -> list[tuple[int, int]]:
+    return _db.conn.execute("SELECT user_id, best FROM tds_endless WHERE guild_id=? AND scope=? "
+                            "ORDER BY best DESC, at ASC LIMIT ?", (gid, scope, limit)).fetchall()
+
+
+def my_rank(gid, uid, scope):
+    """(best wave, place) or None."""
+    row = _db.conn.execute("SELECT best, at FROM tds_endless WHERE guild_id=? AND user_id=? AND scope=?",
+                           (gid, uid, scope)).fetchone()
+    if row is None:
+        return None
+    ahead = _db.conn.execute("SELECT COUNT(*) FROM tds_endless WHERE guild_id=? AND scope=? AND "
+                             "(best>? OR (best=? AND at<?))", (gid, scope, row[0], row[0], row[1])).fetchone()[0]
+    return row[0], ahead + 1
 
 
 # ----------------------------------------------------------------------
@@ -218,21 +329,30 @@ def burger(g): return em(g, "HamburgerCat", "🍔")
 def coin(g): return em(g, "coin_slimey", "🪙")
 def tower_icon(g, key): return em(g, TOWERS[key]["emoji"], TOWERS[key]["fallback"])
 def slime_icon(g, key): return em(g, SLIMES[key]["emoji"], SLIMES[key]["fallback"])
+def dirt(g): return em(g, "Dirt", "🟫")
+
+
+def row_label(grass, row) -> str:
+    """Letter of a grass row; dirt rows have no letter."""
+    return ROW_LETTERS[row] if row < grass else "↑"
 
 
 # ----------------------------------------------------------------------
 #  Game engine (no Discord calls in here)
 # ----------------------------------------------------------------------
 class Tower:
-    def __init__(self, key):
+    def __init__(self, key, hp=None):
+        spec = TOWERS[key]
         self.key = key
-        self.hp = TOWERS[key]["hp"]
+        self.hp = spec["hp"] if hp is None else hp
         self.wait = 0.0
+        self.gift_wait = spec["gift"]["every"] if "gift" in spec else 0.0
+        self.star_wait = spec["star"]["every"] if "star" in spec else 0.0
 
 
 class Slime:
-    def __init__(self, kind, col, hp):
-        self.kind, self.col, self.row = kind, col, SPAWN_ROW
+    def __init__(self, kind, col, hp, row):
+        self.kind, self.col, self.row = kind, col, row
         self.hp = self.max_hp = hp
         self.move = 0.0
         self.attack = 0.0
@@ -244,18 +364,21 @@ class Snapshot:
 
     def __init__(self, e):
         self.wave, self.base_hp = e.wave, e.base_hp
-        self.towers = {spot: Tower(t.key) for spot, t in e.towers.items()}
-        self.slimes = [Slime(s.kind, s.col, s.hp) for s in e.slimes]
-        for copy, original in zip(self.slimes, e.slimes):
-            copy.row = original.row
+        self.rows, self.grass = e.rows, e.grass
+        self.towers = {spot: Tower(t.key, t.hp) for spot, t in e.towers.items()}
+        self.slimes = [Slime(s.kind, s.col, s.hp, s.row) for s in e.slimes]
 
     def slime_at(self, col, row):
         return next((s for s in self.slimes if s.col == col and s.row == row), None)
 
 
 class Engine:
-    def __init__(self, mode, loadout, upgrades):
+    def __init__(self, mode, loadout, upgrades, map_key=DEFAULT_MAP):
         self.mode = mode
+        self.map_key = map_key
+        self.grass = MAPS[map_key]["grass"]
+        self.rows = self.grass + MAPS[map_key]["dirt"]
+        self.spawn_row = self.rows - 1                      # top dirt row: slimes appear here
         self.loadout = list(loadout)
         self.base_hp = self.max_base_hp = upgrade_value("hp", upgrades["hp"])
         self.per_wave = upgrade_value("wave", upgrades["wave"])
@@ -270,6 +393,7 @@ class Engine:
         self.spawn_wait = 0.0
         self.result = None                                  # None / "win" / "loss"
         self.history: list[Snapshot] = []                   # one per played wave
+        self.bait_used = False
 
     def slime_hp(self, kind, wave):
         mode = MODES[self.mode]
@@ -316,8 +440,21 @@ class Engine:
         self.spawn_wait = 0.0
         return True
 
+    def summon_golden(self) -> bool:
+        """Golden Bait: the next slime of this wave is a Golden Slime (once per match, only during a wave)."""
+        if self.bait_used or not self.in_wave or self.result:
+            return False
+        self.bait_used = True
+        self.queue.append("golden")
+        self.spawn_wait = 0.0
+        return True
+
     def slime_at(self, col, row):
         return next((s for s in self.slimes if s.col == col and s.row == row), None)
+
+    def used_slots(self) -> int:
+        """Stars made by the Christmas Tree don't count for the tower limit."""
+        return sum(1 for t in self.towers.values() if not TOWERS[t.key].get("hidden"))
 
     def split(self, boss):
         """Big Slimes appear around a dead boss; those without a free spot come from the top."""
@@ -326,17 +463,17 @@ class Engine:
         placed = 0
         for col in cols[:BOSS_CHILDREN]:
             if not self.slime_at(col, boss.row) and (col, boss.row) not in self.towers:
-                child = Slime("big", col, hp)
-                child.row = boss.row
+                child = Slime("big", col, hp, boss.row)
                 self.slimes.append(child)
                 placed += 1
         self.queue += ["big"] * (BOSS_CHILDREN - placed)
 
     def remove(self, col, row) -> int | None:
         """Removes a tower and returns the refunded burgers (None if nothing is there)."""
-        tower = self.towers.pop((col, row), None)
-        if tower is None or self.result:
+        tower = self.towers.get((col, row))
+        if tower is None or self.result or TOWERS[tower.key].get("hidden"):
             return None
+        del self.towers[(col, row)]
         refund = int(TOWERS[tower.key]["cost"] * REMOVE_REFUND)
         self.burgers += refund
         return refund
@@ -345,14 +482,64 @@ class Engine:
         """Returns an error text, or None when the tower was placed."""
         if self.result: return "The match is over."
         if key not in self.loadout: return "That tower is not in your bag."
-        if not (0 <= col < COLS and 0 <= row < SPAWN_ROW): return "You can't build there."
+        if not (0 <= col < COLS and 0 <= row < self.grass): return "You can't build there."
         if (col, row) in self.towers or self.slime_at(col, row): return "That spot is taken!"
-        if len(self.towers) >= self.tower_limit: return f"Tower limit reached ({self.tower_limit})!"
+        if self.used_slots() >= self.tower_limit: return f"Tower limit reached ({self.tower_limit})!"
         cost = TOWERS[key]["cost"]
         if self.burgers < cost: return f"Not enough burgers! You need {cost}."
         self.burgers -= cost
         self.towers[(col, row)] = Tower(key)
         return None
+
+    # ---- helpers of step() ----
+    def reap(self) -> bool:
+        """Removes dead slimes, pays the burgers, lets a dead boss split."""
+        dead = [s for s in self.slimes if s.hp <= 0]
+        if not dead:
+            return False
+        self.slimes = [s for s in self.slimes if s.hp > 0]
+        self.burgers += sum(SLIMES[s.kind]["reward"] for s in dead)
+        for boss in [s for s in dead if s.kind == "mega" and self.mode != "medium"]:
+            self.split(boss)
+        return True
+
+    def explode(self, col, row, spec):
+        """Hurts every slime in the 3x3 around a broken box, and pushes the ones that survive one cell back."""
+        hit = [s for s in self.slimes if s.hp > 0 and abs(s.col - col) <= 1 and abs(s.row - row) <= 1]
+        for s in hit:
+            s.hp -= spec["damage"]
+        for s in sorted((s for s in hit if s.hp > 0), key=lambda s: -s.row):      # the top ones go first
+            for _ in range(spec["push"]):
+                spot = (s.col, s.row + 1)
+                if s.row + 1 > self.spawn_row or self.slime_at(*spot) or spot in self.towers:
+                    break
+                s.row += 1
+                s.move = 0.0
+
+    def trigger_trap(self, slime, col, row):
+        spec = TOWERS[self.towers[(col, row)].key]["trap"]
+        del self.towers[(col, row)]                          # one use
+        if slime.hp <= spec["kill_hp"]:
+            slime.hp = 0
+        else:
+            slime.hp -= spec["boss_damage"]
+
+    def make_star(self, tower_col, spec):
+        """Christmas Tree: one random slime on its column or the two nearest ones turns into a Star (a wall)."""
+        near = [tower_col, tower_col + 1, tower_col - 1]
+        if tower_col == 0:
+            near = [0, 1, 2]
+        elif tower_col == COLS - 1:
+            near = [COLS - 1, COLS - 2, COLS - 3]
+        cols = set(near[:3])
+        targets = [s for s in self.slimes if s.hp > 0 and s.col in cols and s.hp <= spec["max_hp"]
+                   and (s.col, s.row) not in self.towers]
+        if not targets:
+            return False
+        slime = random.choice(targets)
+        self.slimes.remove(slime)
+        self.towers[(slime.col, slime.row)] = Tower("star", max(1, round(slime.hp * spec["share"])))
+        return True
 
     def step(self, dt=TICK) -> bool:
         """Advances the battle. Returns True if something visible changed."""
@@ -362,41 +549,59 @@ class Engine:
         # spawn
         self.spawn_wait -= dt
         if self.queue and self.spawn_wait <= 0:
-            free = [c for c in range(COLS) if not self.slime_at(c, SPAWN_ROW)]
+            free = [c for c in range(COLS) if not self.slime_at(c, self.spawn_row)]
             if free:
                 kind = self.queue.pop()
-                self.slimes.append(Slime(kind, random.choice(free), self.slime_hp(kind, self.wave)))
+                if kind == "classic" and random.random() < GOLDEN_CHANCE:
+                    kind = "golden"
+                self.slimes.append(Slime(kind, random.choice(free), self.slime_hp(kind, self.wave), self.spawn_row))
                 self.spawn_wait = self.spawn_gap(self.wave)
                 changed = True
-        # towers shoot the closest slime above them
-        for (col, row), tower in self.towers.items():
+        # towers
+        for spot, tower in list(self.towers.items()):
+            if self.towers.get(spot) is not tower:
+                continue
+            col, row = spot
             spec = TOWERS[tower.key]
+            if "gift" in spec:                                   # Christmas Tree: presents
+                tower.gift_wait -= dt
+                if tower.gift_wait <= 0:
+                    tower.gift_wait += spec["gift"]["every"]
+                    self.burgers += spec["gift"]["burgers"]
+                    changed = True
+            if "star" in spec:                                   # Christmas Tree: Star
+                tower.star_wait -= dt
+                if tower.star_wait <= 0:
+                    tower.star_wait += spec["star"]["every"]
+                    if self.make_star(col, spec["star"]):
+                        changed = True
             if not spec["damage"]:
                 continue
             tower.wait = max(0.0, tower.wait - dt)
             if tower.wait > 0:
                 continue
-            targets = [s for s in self.slimes if s.col == col and s.row > row and s.hp > 0]
+            targets = sorted((s for s in self.slimes if s.col == col and s.row > row and s.hp > 0), key=lambda s: s.row)
             if targets:
-                target = min(targets, key=lambda s: s.row)
-                target.hp -= spec["damage"] * spec.get("shots", 1)
-                if spec["freeze"] and not SLIMES[target.kind]["freeze_immune"]:
-                    target.frozen = spec["freeze"] * (BOSS_FREEZE if target.kind == "mega" else 1)
+                for target in targets[:spec.get("pierce", 1)]:
+                    target.hp -= spec["damage"] * spec.get("shots", 1)
+                    if spec["freeze"] and not SLIMES[target.kind]["freeze_immune"]:
+                        target.frozen = spec["freeze"] * (BOSS_FREEZE if target.kind == "mega" else 1)
                 tower.wait = spec["cooldown"]
                 changed = True
-        dead = [s for s in self.slimes if s.hp <= 0]
-        if dead:
-            self.slimes = [s for s in self.slimes if s.hp > 0]
-            self.burgers += sum(SLIMES[s.kind]["reward"] for s in dead)
-            for boss in [s for s in dead if s.kind == "mega" and self.mode != "medium"]:
-                self.split(boss)
+        if self.reap():
+            changed = True
         # slimes move / attack (lowest first, so a queue moves smoothly)
         for s in sorted(self.slimes, key=lambda s: s.row):
+            if s.hp <= 0:                                        # died to a trap or an explosion a moment ago
+                continue
             spec = SLIMES[s.kind]
             if s.frozen > 0:
                 s.frozen -= dt
                 continue
-            tower = self.towers.get((s.col, s.row - 1))
+            below = (s.col, s.row - 1)
+            tower = self.towers.get(below)
+            if tower and TOWERS[tower.key].get("trap"):
+                tower = None                                     # slimes walk into a trap, they don't fight it
             if tower:
                 s.attack += dt
                 if s.attack >= spec["attack_every"]:
@@ -404,7 +609,10 @@ class Engine:
                     tower.hp -= spec["damage"]
                     changed = True
                     if tower.hp <= 0:
-                        del self.towers[(s.col, s.row - 1)]
+                        del self.towers[below]
+                        boom = TOWERS[tower.key].get("explode")
+                        if boom:
+                            self.explode(*below, boom)
                 continue
             s.move = min(s.move + dt, spec["speed"])
             if s.move < spec["speed"]:
@@ -417,6 +625,11 @@ class Engine:
                 s.row -= 1
                 s.move = 0.0
                 changed = True
+                trap = self.towers.get((s.col, s.row))
+                if trap and TOWERS[trap.key].get("trap"):
+                    self.trigger_trap(s, s.col, s.row)
+        if self.reap():
+            changed = True
         # end of wave / match
         if self.base_hp <= 0:
             self.result, self.in_wave = "loss", False
@@ -433,25 +646,30 @@ class Engine:
         return changed
 
     def rewards(self):
-        """(pancakes, xp)"""
+        """(pancakes, xp), the map multiplies both"""
+        mult = MAPS[self.map_key]["reward"]
         if self.result == "win":
-            return MODES[self.mode]["win_pancakes"], XP_PER_WAVE * self.cleared + MODES[self.mode]["win_xp"]
-        return MODES[self.mode]["per_wave"] * self.cleared, XP_PER_WAVE * self.cleared
+            pancakes, xp = MODES[self.mode]["win_pancakes"], XP_PER_WAVE * self.cleared + MODES[self.mode]["win_xp"]
+        else:
+            pancakes, xp = MODES[self.mode]["per_wave"] * self.cleared, XP_PER_WAVE * self.cleared
+        return round(pancakes * mult), round(xp * mult)
 
 
 # ----------------------------------------------------------------------
 #  Drawing
 # ----------------------------------------------------------------------
-def draw_board(guild, e: Engine) -> str:
-    grass = em(guild, "grass", "🌿")
+def draw_board(guild, e) -> str:
+    grass, dirt_icon = em(guild, "grass", "🌿"), dirt(guild)
     lines = ["".join(f"{n}️⃣" for n in range(1, COLS + 1))]
-    for row in range(ROWS - 1, -1, -1):
+    for row in range(e.rows - 1, -1, -1):
         cells = []
         for col in range(COLS):
             s = e.slime_at(col, row)
             t = e.towers.get((col, row))
-            cells.append(slime_icon(guild, s.kind) if s else tower_icon(guild, t.key) if t else grass)
-        lines.append("".join(cells) + f"  **{ROW_NAMES[row]}**")
+            ground = grass if row < e.grass else dirt_icon
+            cells.append(slime_icon(guild, s.kind) if s else tower_icon(guild, t.key) if t else ground)
+        label = f"**{ROW_LETTERS[row]}**" if row < e.grass else DIRT_LABEL
+        lines.append("".join(cells) + f"  {label}")
     lines.append("**------------ BASE ------------**")
     return "\n".join(lines)
 
@@ -465,16 +683,18 @@ def match_embed(guild, game) -> discord.Embed:
     e = game.engine
     text = draw_board(guild, e)
     text += (f"\n💗 **{e.base_hp}**  |  WAVE **{wave_label(e)}**  |  {burger(guild)} **{e.burgers}**"
-             f"  |  🔒 {len(e.towers)}/{e.tower_limit}")
-    embed = discord.Embed(title=f"Niko's Slime Defense · {MODES[e.mode]['name']} · x{game.speed}", description=text, colour=COLOUR)
+             f"  |  🔒 {e.used_slots()}/{e.tower_limit}")
+    embed = discord.Embed(title=f"Niko's Slime Defense · {MODES[e.mode]['name']} · {MAPS[e.map_key]['name']} · x{game.speed}",
+                          description=text, colour=COLOUR)
     if e.slimes:
         ordered = sorted(e.slimes, key=lambda s: s.row)
-        parts = [f"`{s.col + 1}{ROW_NAMES[s.row]}` {slime_icon(guild, s.kind)} {s.hp}/{s.max_hp}{' 🧊' if s.frozen > 0 else ''}" for s in ordered[:12]]
+        parts = [f"`{s.col + 1}{row_label(e.grass, s.row)}` {slime_icon(guild, s.kind)} {s.hp}/{s.max_hp}{' 🧊' if s.frozen > 0 else ''}" for s in ordered[:12]]
         if len(ordered) > 12:
             parts.append(f"+{len(ordered) - 12} more")
         embed.add_field(name=f"{slime_icon(guild, 'classic')} Slime HP", value=" · ".join(parts), inline=False)
     if e.towers:
-        parts = [f"`{c + 1}{ROW_NAMES[r]}` {tower_icon(guild, t.key)} {t.hp}" for (c, r), t in sorted(e.towers.items())]
+        parts = [f"`{c + 1}{row_label(e.grass, r)}` {tower_icon(guild, t.key)} {'trap' if TOWERS[t.key].get('trap') else t.hp}"
+                 for (c, r), t in sorted(e.towers.items())]
         value = " · ".join(parts)
         embed.add_field(name="Tower HP", value=value if len(value) <= 1024 else value[:1000].rsplit(" · ", 1)[0] + " …", inline=False)
     if game.paused:
@@ -504,11 +724,19 @@ class Game:
         self.over = False
         self.last_action = time.time()
         self.lock = asyncio.Lock()
-        self.task = None
+        self.wake = asyncio.Event()                      # "the picture is out of date", wakes the render loop
+        self.task = None                                 # the battle
+        self.render_task = None                          # the picture, runs on its own so the battle never waits for Discord
+        self.view = MatchView(self)                      # one view for the whole match
 
     @property
     def key(self):
         return self.guild.id, self.member.id
+
+    def request_render(self):
+        """Never waits: the render loop does the Discord call."""
+        self.dirty = True
+        self.wake.set()
 
     async def render(self):
         if self.over or self.message is None:
@@ -517,15 +745,38 @@ class Game:
             if self.over:
                 return
             self.dirty = False
+            sig = self.view.signature()
+            kwargs = {"embed": match_embed(self.guild, self)}
+            if sig != self.view.sent_sig:                # buttons only travel when something about them changed
+                self.view.apply()
+                kwargs["view"] = self.view
             try:
-                await self.message.edit(embed=match_embed(self.guild, self), view=MatchView(self))
+                await asyncio.wait_for(self.message.edit(**kwargs), timeout=20)
+                self.view.sent_sig = sig
             except discord.NotFound:
                 self.message = None
-            except discord.HTTPException:
-                self.dirty = True
+            except (discord.HTTPException, asyncio.TimeoutError):
+                self.dirty = True                        # try again with the next tick
+
+    async def render_loop(self):
+        try:
+            while not self.over:
+                await self.wake.wait()
+                self.wake.clear()
+                if self.over:
+                    return
+                try:
+                    await self.render()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    self.dirty = True
+                    print(f"TDS render failed: {error!r}")
+                await asyncio.sleep(RENDER_EVERY)         # Discord rate limit
+        except asyncio.CancelledError:
+            raise
 
     async def run(self):
-        last_render = 0.0
         try:
             while not self.over:
                 await asyncio.sleep(TICK / self.speed)
@@ -536,9 +787,7 @@ class Game:
                     return
                 if not self.paused and self.engine.in_wave:
                     self.last_action = time.time()
-                    if self.engine.step():
-                        self.dirty = True
-                    if not self.engine.in_wave:
+                    if self.engine.step() or not self.engine.in_wave:
                         self.dirty = True
                 elif time.time() - self.last_action > IDLE_LIMIT:
                     await self.finish(forced=True)
@@ -546,9 +795,8 @@ class Game:
                 if self.engine.result:
                     await self.finish()
                     return
-                if self.dirty and time.time() - last_render >= RENDER_EVERY:
-                    last_render = time.time()
-                    await self.render()
+                if self.dirty:
+                    self.wake.set()                        # also retries a failed edit
         except asyncio.CancelledError:
             raise
         except Exception as error:                      # never leave a stuck match behind
@@ -562,40 +810,60 @@ class Game:
             try: await self.pause_message.delete()
             except discord.HTTPException: pass
             self.pause_message = None
-        await self.render()
+        self.request_render()
 
     async def finish(self, forced=False):
         if self.over:
             return
         self.over = True                                 # set before any await: rewards are paid once
+        if self.render_task and self.render_task is not asyncio.current_task():
+            self.render_task.cancel()
+        self.view.stop()
         e = self.engine
         if forced and not e.result:
             if e.in_wave or not e.history:                # quit in the middle of a wave (or before the first)
                 e.history.append(Snapshot(e))
             e.result, e.in_wave = "loss", False
         GAMES.pop(self.key, None)
+        try:
+            await self._finish_rest(e)
+        except Exception as error:                       # whatever happens, the channel must still go away
+            print(f"TDS finish failed: {error!r}")
+        finally:
+            asyncio.create_task(close_channel(self.channel, CLOSE_AFTER))
+
+    async def _finish_rest(self, e):
         pancakes, xp = e.rewards()
         add_pancakes(self.guild.id, self.member.id, pancakes)
         if xp:
             try: await _give_xp(self.member, xp)
-            except discord.HTTPException: pass
+            except Exception as error: print(f"TDS xp failed: {error!r}")
+        if e.mode == "endless" and e.cleared > 0 and LEADERBOARD_MAP in (None, e.map_key):
+            try: record_endless(self.guild.id, self.member.id, e.cleared)
+            except Exception as error: print(f"TDS leaderboard failed: {error!r}")
         g = self.guild
         title = "TRIUMPH" if e.result == "win" else "LOSS"
         waves = "All Cleared" if e.result == "win" else (
             f"{e.cleared}/{MODES[e.mode]['waves']}" if MODES[e.mode]["waves"] else str(e.cleared))
         summary = (f"{pancake(g)} Pancakes: **+{pancakes}**\n✨ XP: **+{xp}**\n"
-                   f"🎚️ Mode: **{MODES[e.mode]['name']}**\n🌊 Waves: **{waves}**")
+                   f"🎚️ Mode: **{MODES[e.mode]['name']}**\n🗺️ Map: **{MAPS[e.map_key]['name']}** "
+                   f"(reward x{MAPS[e.map_key]['reward']:g})\n🌊 Waves: **{waves}**")
         result = discord.Embed(title=f"{coin(g)} {title} {coin(g)}", description=summary, colour=COLOUR)
-        async with self.lock:
-            if self.pause_message:
-                try: await self.pause_message.delete()
-                except discord.HTTPException: pass
-            try:
-                if self.message:
-                    await self.message.edit(embed=match_embed(g, self), view=None)
-                await self.channel.send(content=self.member.mention, embed=result, view=LeaveView(self.member.id))
-            except discord.HTTPException:
-                pass
+        async def say_result():
+            async with self.lock:
+                if self.pause_message:
+                    try: await self.pause_message.delete()
+                    except discord.HTTPException: pass
+                try:
+                    if self.message:
+                        await self.message.edit(embed=match_embed(g, self), view=None)
+                    await self.channel.send(content=self.member.mention, embed=result, view=LeaveView(self.member.id))
+                except discord.HTTPException:
+                    pass
+        try:
+            await asyncio.wait_for(say_result(), timeout=60)
+        except asyncio.TimeoutError:
+            print("TDS finish: Discord was too slow, going on")
         log = g.get_channel(LOG_CHANNEL_ID)
         if log:
             loadout = "\n".join(f"{tower_icon(g, k)} {TOWERS[k]['name']}" for k in e.loadout)
@@ -611,9 +879,8 @@ class Game:
                 _db.conn.executemany("INSERT OR REPLACE INTO tds_history (message_id, page, wave, text) VALUES (?, ?, ?, ?)",
                                      [(message.id, n, wave, text) for n, (wave, text) in enumerate(pages)])
                 _db.conn.commit()
-            except discord.HTTPException as error:
+            except Exception as error:
                 print(f"TDS log failed: {error!r}")
-        asyncio.create_task(close_channel(self.channel, CLOSE_AFTER))
 
 
 async def close_channel(channel, delay=0):
@@ -656,15 +923,40 @@ class OwnedView(discord.ui.View):
 
 
 class MatchView(OwnedView):
+    """One view for the whole match: only the disabled flags change, the buttons stay the same."""
+
     def __init__(self, game: Game):
         super().__init__(game.member.id, timeout=None)
         self.game = game
+        self.sent_sig = None
+        gid, uid = game.key
         button(self, "Place tower", self.place, discord.ButtonStyle.success)
-        if has_remove_tool(*game.key):
-            button(self, "Remove tower", self.remove, disabled=not game.engine.towers)
-        button(self, "Start wave", self.start, discord.ButtonStyle.primary, disabled=game.engine.in_wave or game.paused)
-        button(self, "Pause", self.pause, disabled=game.paused)
+        self.remove_btn = button(self, "Remove tower", self.remove) if has_remove_tool(gid, uid) else None
+        self.start_btn = button(self, "Start wave", self.start, discord.ButtonStyle.primary)
+        self.pause_btn = button(self, "Pause", self.pause)
         button(self, "End match", self.end, discord.ButtonStyle.danger)
+        self.bait_btn = (button(self, "Golden Bait", self.bait, discord.ButtonStyle.secondary,
+                                emoji=slime_icon(game.guild, "golden")) if has_bait(gid, uid) else None)
+        self.apply()
+
+    def states(self):
+        g, e = self.game, self.game.engine
+        return {
+            "remove": not any(not TOWERS[t.key].get("hidden") for t in e.towers.values()),
+            "start": e.in_wave or g.paused or e.result is not None,
+            "pause": g.paused,
+            "bait": e.bait_used or not e.in_wave or g.paused,
+        }
+
+    def signature(self):
+        return tuple(self.states().values())
+
+    def apply(self):
+        st = self.states()
+        if self.remove_btn: self.remove_btn.disabled = st["remove"]
+        self.start_btn.disabled = st["start"]
+        self.pause_btn.disabled = st["pause"]
+        if self.bait_btn: self.bait_btn.disabled = st["bait"]
 
     async def place(self, i):
         if self.game.over:
@@ -674,7 +966,7 @@ class MatchView(OwnedView):
         await i.response.send_message(view.text(), view=view, ephemeral=True)
 
     async def remove(self, i):
-        if self.game.over or not self.game.engine.towers:
+        if self.game.over or not any(not TOWERS[t.key].get("hidden") for t in self.game.engine.towers.values()):
             await i.response.send_message("There is nothing to remove.", ephemeral=True); return
         self.game.last_action = time.time()
         view = RemoveView(self.game)
@@ -682,9 +974,16 @@ class MatchView(OwnedView):
 
     async def start(self, i):
         await i.response.defer()
-        if not self.game.paused and self.game.engine.start_wave():
+        if not self.game.over and not self.game.paused and self.game.engine.start_wave():
             self.game.last_action = time.time()
-            await self.game.render()
+            self.game.request_render()
+
+    async def bait(self, i):
+        if self.game.over or self.game.paused or not self.game.engine.summon_golden():
+            await i.response.send_message("Use the Golden Bait during a wave (once per match)!", ephemeral=True); return
+        await i.response.defer()
+        self.game.last_action = time.time()
+        self.game.request_render()
 
     async def pause(self, i):
         await i.response.defer()
@@ -698,7 +997,7 @@ class MatchView(OwnedView):
         if self.game.over:
             await i.response.send_message("The match is over.", ephemeral=True); return
         self.game.paused = True
-        self.game.dirty = True
+        self.game.request_render()
         await i.response.send_message("⏸️ **GAME PAUSED**, do you want to quit?",
                                       view=QuitView(self.game))
 
@@ -743,10 +1042,11 @@ class RemoveView(OwnedView):
     def __init__(self, game):
         super().__init__(game.member.id, timeout=180)
         self.game = game
-        placed = sorted(game.engine.towers.items(), key=lambda item: (item[0][1], item[0][0]))
+        placed = sorted(((spot, t) for spot, t in game.engine.towers.items() if not TOWERS[t.key].get("hidden")),
+                        key=lambda item: (item[0][1], item[0][0]))
         for n in range(0, len(placed), 25):
             menu = discord.ui.Select(placeholder="Pick a tower to remove" + (" (more)" if n else ""), options=[
-                discord.SelectOption(label=f"{c + 1}{ROW_NAMES[r]} {TOWERS[t.key]['name']}", value=f"{c}:{r}",
+                discord.SelectOption(label=f"{c + 1}{row_label(game.engine.grass, r)} {TOWERS[t.key]['name']}", value=f"{c}:{r}",
                                      description=f"HP {t.hp} · refund {int(TOWERS[t.key]['cost'] * REMOVE_REFUND)} burgers")
                 for (c, r), t in placed[n:n + 25]])
             menu.callback = self.pick(menu)
@@ -760,14 +1060,14 @@ class RemoveView(OwnedView):
         async def callback(i):
             col, row = map(int, menu.values[0].split(":"))
             refund = None if self.game.over else self.game.engine.remove(col, row)
-            note = "⚠️ That tower is already gone." if refund is None else f"✅ Removed **{col + 1}{ROW_NAMES[row]}**, +{refund} burgers."
-            if self.game.over or not self.game.engine.towers:
+            note = "⚠️ That tower is already gone." if refund is None else f"✅ Removed **{col + 1}{row_label(self.game.engine.grass, row)}**, +{refund} burgers."
+            if self.game.over or not any(not TOWERS[t.key].get("hidden") for t in self.game.engine.towers.values()):
                 await i.response.edit_message(content=note, view=None)
             else:
                 view = RemoveView(self.game)
                 await i.response.edit_message(content=view.text(note), view=view)
             self.game.last_action = time.time()
-            await self.game.render()
+            self.game.request_render()
         return callback
 
 
@@ -787,22 +1087,23 @@ class PickTowerView(OwnedView):
                 button(self, str(c + 1), self.go(tower=tower, col=c), discord.ButtonStyle.primary, row=c // 4)
             button(self, "Back", self.go(), row=2)
         else:
-            for n, r in enumerate(range(SPAWN_ROW - 1, -1, -1)):
+            spots = list(range(e.grass - 1, -1, -1))
+            for n, r in enumerate(spots):
                 taken = (col, r) in e.towers or e.slime_at(col, r) is not None
-                button(self, f"{col + 1}{ROW_NAMES[r]}", self.build(r), discord.ButtonStyle.success,
-                       row=n // 3, disabled=taken)
-            button(self, "Back", self.go(tower=tower), row=2)
+                button(self, f"{col + 1}{ROW_LETTERS[r]}", self.build(r), discord.ButtonStyle.success,
+                       row=n // 5, disabled=taken)
+            button(self, "Back", self.go(tower=tower), row=len(spots) // 5)
 
     def text(self, note=""):
         g, e = self.game.guild, self.game.engine
         head = f"{note}\n" if note else ""
-        head += f"{burger(g)} **{e.burgers}**  |  🔒 {len(e.towers)}/{e.tower_limit}\n"
+        head += f"{burger(g)} **{e.burgers}**  |  🔒 {e.used_slots()}/{e.tower_limit}\n"
         if self.tower is None:
             return head + "**Pick a tower to place!**"
         name = f"{tower_icon(g, self.tower)} {TOWERS[self.tower]['name']}"
         if self.col is None:
             return head + f"{name}: **pick a column (1-7)**"
-        return head + f"{name}, column {self.col + 1}: **pick a row** (E is the top, A is next to the base)"
+        return head + f"{name}, column {self.col + 1}: **pick a row** ({ROW_LETTERS[e.grass - 1]} is the top, A is next to the base)"
 
     def go(self, tower=None, col=None):
         async def callback(i):
@@ -821,8 +1122,8 @@ class PickTowerView(OwnedView):
             self.game.last_action = time.time()
             # stay on the same tower, so building several in a row is quick
             view = PickTowerView(self.game, self.tower)
-            await i.response.edit_message(content=view.text(f"✅ Placed at **{self.col + 1}{ROW_NAMES[row]}**!"), view=view)
-            await self.game.render()
+            await i.response.edit_message(content=view.text(f"✅ Placed at **{self.col + 1}{ROW_LETTERS[row]}**!"), view=view)
+            self.game.request_render()
         return callback
 
 
@@ -845,6 +1146,7 @@ class StartView(OwnedView):
         self.owned = owned_towers(gid, uid)
         self.bag = upgrade_value("bag", player(gid, uid)["bag"])
         self.mode = "easy"
+        self.map = DEFAULT_MAP
         self.towers = ["cannon"]
         self.speed = DEFAULT_SPEED
         self.build()
@@ -855,7 +1157,11 @@ class StartView(OwnedView):
             discord.SelectOption(label=m["name"], value=k, default=k == self.mode,
                                  description=f"{m['waves']} waves" if m["waves"] else "Waves never stop")
             for k, m in MODES.items()])
-        towers = discord.ui.Select(placeholder="Pick your towers", row=1, min_values=1,
+        map_menu = discord.ui.Select(placeholder="Pick a map", row=1, options=[
+            discord.SelectOption(label=m["name"], value=k, default=k == self.map,
+                                 description=f"{m['grass']} build rows · reward x{m['reward']:g}")
+            for k, m in MAPS.items()])
+        towers = discord.ui.Select(placeholder="Pick your towers", row=2, min_values=1,
                                    max_values=min(self.bag, len(self.owned)), options=[
             discord.SelectOption(label=TOWERS[k]["name"], value=k, default=k in self.towers,
                                  description=f"Place cost: {TOWERS[k]['cost']} burgers")
@@ -869,20 +1175,25 @@ class StartView(OwnedView):
             self.towers = list(towers.values); self.build()
             await i.response.edit_message(content=self.text(), view=self)
 
-        speed = discord.ui.Select(placeholder="Pick a game speed", row=2, options=[
+        async def map_cb(i):
+            self.map = map_menu.values[0]; self.build()
+            await i.response.edit_message(content=self.text(), view=self)
+
+        speed = discord.ui.Select(placeholder="Pick a game speed", row=3, options=[
             discord.SelectOption(label=f"Speed x{n}", value=str(n), default=n == self.speed) for n in SPEEDS])
 
         async def speed_cb(i):
             self.speed = int(speed.values[0]); self.build()
             await i.response.edit_message(content=self.text(), view=self)
 
-        mode.callback, towers.callback, speed.callback = mode_cb, towers_cb, speed_cb
-        self.add_item(mode); self.add_item(towers); self.add_item(speed)
-        button(self, "Confirm and start", self.confirm, discord.ButtonStyle.success, row=3)
+        mode.callback, map_menu.callback, towers.callback, speed.callback = mode_cb, map_cb, towers_cb, speed_cb
+        self.add_item(mode); self.add_item(map_menu); self.add_item(towers); self.add_item(speed)
+        button(self, "Confirm and start", self.confirm, discord.ButtonStyle.success, row=4)
 
     def text(self):
         names = ", ".join(TOWERS[k]["name"] for k in self.towers)
-        return (f"**New match**\nMode: **{MODES[self.mode]['name']}**\nSpeed: **x{self.speed}**\n"
+        return (f"**New match**\nMode: **{MODES[self.mode]['name']}**\n"
+                f"Map: **{MAPS[self.map]['name']}** (reward x{MAPS[self.map]['reward']:g})\nSpeed: **x{self.speed}**\n"
                 f"Tower bag ({len(self.towers)}/{self.bag}): **{names}**")
 
     async def confirm(self, i):
@@ -894,7 +1205,7 @@ class StartView(OwnedView):
             self.stop()
             await i.response.edit_message(content="Creating your match...", view=None)
             try:
-                game = await start_game(i.user, self.mode, self.towers, self.speed)
+                game = await start_game(i.user, self.mode, self.towers, self.speed, self.map)
             except (discord.HTTPException, RuntimeError) as error:
                 print(f"TDS could not start a match: {error!r}")
                 await i.edit_original_response(content="I couldn't create your match channel. Please tell an admin!")
@@ -904,7 +1215,7 @@ class StartView(OwnedView):
             STARTING.discard(key)
 
 
-async def start_game(member, mode, loadout, speed=DEFAULT_SPEED) -> Game:
+async def start_game(member, mode, loadout, speed=DEFAULT_SPEED, map_key=DEFAULT_MAP) -> Game:
     guild = member.guild
     category = guild.get_channel(MATCH_CATEGORY_ID)
     if category is None:
@@ -919,18 +1230,62 @@ async def start_game(member, mode, loadout, speed=DEFAULT_SPEED) -> Game:
     _db.conn.execute("INSERT OR IGNORE INTO tds_channels (channel_id) VALUES (?)", (channel.id,))
     _db.conn.commit()
     ups = player(guild.id, member.id)
-    game = Game(member, channel, Engine(mode, loadout, ups), speed)
+    game = Game(member, channel, Engine(mode, loadout, ups, map_key), speed)
     try:
-        game.message = await channel.send(content=member.mention, embed=match_embed(guild, game), view=MatchView(game))
+        game.message = await channel.send(content=member.mention, embed=match_embed(guild, game), view=game.view)
+        game.view.sent_sig = game.view.signature()
     except discord.HTTPException:
         await close_channel(channel)
         raise
     GAMES[game.key] = game
     game.task = asyncio.create_task(game.run())
+    game.render_task = asyncio.create_task(game.render_loop())
     return game
 
 
 # ---------------- shops ----------------
+def tower_specs(key) -> list[str]:
+    t = TOWERS[key]
+    lines = []
+    if t.get("freeze"):
+        lines.append(f"✨ Spec: freezes an enemy for {t['freeze']:g}s (at x1 speed), not Enchanted Slimes")
+    if t.get("pierce"):
+        lines.append(f"✨ Spec: every shot goes through up to {t['pierce']} enemies")
+    if t.get("blocks"):
+        lines.append("✨ Spec: blocks slimes")
+    if t.get("explode"):
+        b = t["explode"]
+        lines.append(f"✨ Spec: when it breaks it explodes in 3x3 ({b['damage']} damage, survivors are pushed back "
+                     f"{b['push']} cell). Doesn't hurt your towers")
+    if t.get("trap"):
+        b = t["trap"]
+        lines.append(f"✨ Spec: one-use pit, slimes walk into it. Takes a slime with up to {b['kill_hp']} HP, "
+                     f"bigger ones (boss) lose {b['boss_damage']} HP")
+    if t.get("gift"):
+        b = t["gift"]
+        lines.append(f"✨ Spec: drops a present every {b['every']:g}s (+{b['burgers']} burgers)")
+    if t.get("star"):
+        b = t["star"]
+        lines.append(f"✨ Spec: every {b['every']:g}s turns a random enemy (up to {b['max_hp']} HP) on its column or "
+                     f"the two nearest ones into a Star, a wall with {round(b['share'] * 100)}% of the enemy's HP. "
+                     f"The enemy is gone")
+    return lines
+
+
+def tower_stat_lines(guild, key) -> str:
+    t = TOWERS[key]
+    text = ""
+    if t["damage"]:
+        shots = f" x{t['shots']}" if "shots" in t else ""
+        text += f"⚔️ Damage: {t['damage']}{shots}\n⌛ Cooldown: {t['cooldown']:g}s (at x1 speed)\n"
+    if not t.get("trap"):
+        text += f"❤️ HP: {t['hp']}\n"
+    text += f"{burger(guild)} Place: {t['cost']}\n"
+    for line in tower_specs(key):
+        text += line + "\n"
+    return text
+
+
 def shop_embed(guild, uid) -> discord.Embed:
     data = player(guild.id, uid)
     text = "Buy upgrades, towers and many more! ^~^\n\n**Upgrades --**\n"
@@ -944,6 +1299,10 @@ def shop_embed(guild, uid) -> discord.Embed:
     owned = " ✅ Owned" if has_remove_tool(guild.id, uid) else ""
     text += (f"\n**Remove Tool**{owned}\n*Adds a Remove tower button to your matches "
              f"({int(REMOVE_REFUND * 100)}% burgers back)*\nPrice: {REMOVE_TOOL_PRICE} Pancakes {pancake(guild)}\n")
+    owned = " ✅ Owned" if has_bait(guild.id, uid) else ""
+    text += (f"\n**Golden Bait**{owned}\n*Adds a Golden Bait button to your matches: call a Golden Slime "
+             f"({SLIMES['golden']['reward']} burgers when it dies), once per match, during a wave*\n"
+             f"Price: {BAIT_PRICE} Pancakes {pancake(guild)}\n")
     text += f"\nYour Pancakes: **{data['pancakes']}** {pancake(guild)}"
     return discord.Embed(description=f"## Niko's Pancake Shop! {niko(guild)}\n" + text, colour=COLOUR)
 
@@ -954,6 +1313,7 @@ class ShopView(OwnedView):
         for n, (key, up) in enumerate(UPGRADES.items()):
             button(self, up[0], self.buy(key), discord.ButtonStyle.success, row=n // 2)
         button(self, "Remove Tool", self.tool, discord.ButtonStyle.success, row=2, disabled=has_remove_tool(guild.id, uid))
+        button(self, "Golden Bait", self.bait, discord.ButtonStyle.success, row=2, disabled=has_bait(guild.id, uid))
         button(self, "Tower shop", self.towers, discord.ButtonStyle.primary, row=2)
 
     def buy(self, key):
@@ -968,6 +1328,11 @@ class ShopView(OwnedView):
         await i.response.edit_message(content=note, embed=shop_embed(i.guild, i.user.id),
                                       view=ShopView(i.guild, i.user.id))
 
+    async def bait(self, i):
+        note = buy_bait(i.guild.id, i.user.id)
+        await i.response.edit_message(content=note, embed=shop_embed(i.guild, i.user.id),
+                                      view=ShopView(i.guild, i.user.id))
+
     async def towers(self, i):
         await i.response.edit_message(content=None, embed=tower_shop_embed(i.guild, i.user.id, 0),
                                       view=TowerShopView(i.guild, i.user.id, 0))
@@ -977,7 +1342,7 @@ PER_PAGE = 3
 
 
 def tower_pages():
-    keys = list(TOWERS)
+    keys = [k for k, t in TOWERS.items() if not t.get("reward") and not t.get("hidden")]
     return [keys[n:n + PER_PAGE] for n in range(0, len(keys), PER_PAGE)]
 
 
@@ -986,13 +1351,7 @@ def tower_shop_embed(guild, uid, page) -> discord.Embed:
     text = f"Buy upgrades, towers and many more! ^~^\n\n**Tower Page {page + 1} --**\n"
     for key in tower_pages()[page]:
         t = TOWERS[key]
-        text += f"\n{tower_icon(guild, key)} **{t['name']}**\n"
-        if t["damage"]:
-            shots = f" x{t['shots']}" if "shots" in t else ""
-            text += f"⚔️ Damage: {t['damage']}{shots}\n⌛ Cooldown: {t['cooldown']:g}s (at x1 speed)\n"
-        text += f"❤️ HP: {t['hp']}\n{burger(guild)} Place: {t['cost']}\n"
-        if t["freeze"]:
-            text += f"✨ Spec: freezes an enemy for {t['freeze']:g}s (at x1 speed), not Enchanted Slimes\n"
+        text += f"\n{tower_icon(guild, key)} **{t['name']}**\n" + tower_stat_lines(guild, key)
         if key == "cannon":
             text += "Price: **Free** (Starter Tower)"
         else:
@@ -1105,13 +1464,13 @@ class HistoryView(discord.ui.View):
 
 
 # ---------------- guide ----------------
-GUIDE_TABS = {"play": "How to play", "enemies": "Enemies", "towers": "Towers", "modes": "Modes"}
+GUIDE_TABS = {"play": "How to play", "enemies": "Enemies", "towers": "Towers", "modes": "Modes", "maps": "Maps"}
 
 
 def guide_embed(guild, tab) -> discord.Embed:
     parts = []
     if tab == "play":
-        parts.append("1. Press **START A GAME**, pick a mode, towers and speed\n"
+        parts.append("1. Press **START A GAME**, pick a mode, map, towers and speed\n"
                      "2. **Place tower**: tower -> column -> row\n"
                      "3. Press **Start wave**\n"
                      "4. Towers shoot **up** their column. Don't let slimes reach the BASE!\n"
@@ -1128,22 +1487,21 @@ def guide_embed(guild, tab) -> discord.Embed:
                 text += "\n✨ *Can't be frozen!*"
             if key == "mega":
                 text += f"\n✨ *Splits into {BOSS_CHILDREN} Big Slimes (not on Medium). Freezing lasts half as long*"
+            if key == "golden":
+                text += (f"\n✨ *Rare: {round(GOLDEN_CHANCE * 100)}% chance to take the place of a Classic Slime. "
+                         f"Gives {slime['reward']} burgers! You can also call it with the Golden Bait*")
             parts.append(text)
         parts.append("*Health is the starting value, it grows in later waves.*")
     elif tab == "towers":
         for key, tower in TOWERS.items():
+            if tower.get("hidden"):
+                continue
             icon = tower_icon(guild, key)
-            text = f"{icon} **{tower['name']}** {icon}\n"
-            if tower["damage"]:
-                shots = f" x{tower['shots']}" if "shots" in tower else ""
-                text += f"Damage: {tower['damage']}{shots}\nCooldown: {tower['cooldown']:g}s\n"
-            text += f"Health: {tower['hp']}\nPlace$: {tower['cost']}"
-            if tower["freeze"]:
-                text += f"\n✨ *Freezes an enemy for {tower['freeze']:g}s*"
-            if not tower["damage"]:
-                text += "\n✨ *Blocks slimes*"
+            text = f"{icon} **{tower['name']}** {icon}\n" + tower_stat_lines(guild, key).rstrip("\n")
+            if tower.get("reward"):
+                text += "\n🎁 *Weekly reward for the best Endless player, not sold*"
             parts.append(text)
-    else:
+    elif tab == "modes":
         for key, mode in MODES.items():
             if mode["waves"]:
                 boss = ", boss at the end" if key in ("medium", "hard") else ""
@@ -1152,6 +1510,12 @@ def guide_embed(guild, tab) -> discord.Embed:
             else:
                 parts.append(f"**{mode['name']}**\nNever ends, boss every {ENDLESS_BOSS_EVERY} waves\n"
                              f"Reward: {mode['per_wave']} {pancake(guild)} per cleared wave")
+    elif tab == "maps":
+        for key, m in MAPS.items():
+            parts.append(f"**{m['name']}**\n{m['grass']} rows to build on (A-{ROW_LETTERS[m['grass'] - 1]}) + {m['dirt']} dirt rows\n"
+                         f"Reward: **x{m['reward']:g}** Pancakes and XP")
+        parts.append(f"{dirt(guild)} Slimes walk on dirt, you can't build there, so nobody can spawn-kill!\n"
+                     f"*The mode and the map are separate: you can play Hard mode on the Easy Map.*")
     if tab in ("enemies", "towers"):
         parts.append("*Times are for speed x1.*")
     heading = f"## 📖 Niko's Guide: {GUIDE_TABS[tab]} {niko(guild)}\n"
@@ -1171,6 +1535,85 @@ class GuideView(OwnedView):
         return callback
 
 
+# ---------------- Endless Leaderboard ----------------
+def _name(guild, uid) -> str:
+    member = guild.get_member(uid)
+    return member.display_name if member else f"<@{uid}>"
+
+
+def leaderboard_embed(guild, uid, scope) -> discord.Embed:
+    key = week_key() if scope == "week" else "all"
+    title = "Weekly" if scope == "week" else "All Time"
+    text = f"## 🏆 Endless Leaderboard {niko(guild)}\n**{title}**"
+    if scope == "week":
+        text += f"  ·  resets <t:{next_reset()}:R>"
+    text += "\n\n"
+    medals = ["🥇", "🥈", "🥉"]
+    rows = leaderboard(guild.id, key)
+    if rows:
+        for n, (user_id, best) in enumerate(rows):
+            place = medals[n] if n < 3 else f"`{n + 1}.`"
+            text += f"{place} **{_name(guild, user_id)}**: Wave {best}\n"
+    else:
+        text += "*Nobody is here yet. Be the first!*\n"
+    mine = my_rank(guild.id, uid, key)
+    text += f"\n*Your best: Wave {mine[0]} (#{mine[1]})*" if mine else "\n*You are not on the board yet*"
+    if LEADERBOARD_MAP:
+        text += f"\n*Only Endless matches on the {MAPS[LEADERBOARD_MAP]['name']} count.*"
+    if scope == "week":
+        reward = reward_for_week(key)
+        text += (f"\n\n**This Week's Reward --**\n{tower_icon(guild, reward)} **{TOWERS[reward]['name']}**\n"
+                 f"{tower_stat_lines(guild, reward)}"
+                 f"🎁 The best player of the week gets it!")
+    return discord.Embed(description=text, colour=COLOUR)
+
+
+class LeaderboardView(OwnedView):
+    def __init__(self, uid, scope="week"):
+        super().__init__(uid, timeout=600)
+        for key, label in (("week", "Weekly"), ("all", "All Time")):
+            style = discord.ButtonStyle.primary if key == scope else discord.ButtonStyle.secondary
+            button(self, label, self.show(key), style)
+
+    def show(self, scope):
+        async def callback(i):
+            await i.response.edit_message(embed=leaderboard_embed(i.guild, i.user.id, scope),
+                                          view=LeaderboardView(self.owner_id, scope))
+        return callback
+
+
+async def award_last_week(guild):
+    """Gives the reward tower of last week to the best Endless player of that week (once per week)."""
+    last = previous_week_key()
+    if _db.get_setting("nsd_awarded_week", "") == last:
+        return
+    _db.set_setting("nsd_awarded_week", last)            # mark it first, so a crash can't pay twice
+    rows = leaderboard(guild.id, last, 1)
+    if not rows:
+        return
+    uid, waves = rows[0]
+    key = reward_for_week(last)
+    _db.conn.execute("INSERT OR IGNORE INTO tds_towers (guild_id, user_id, tower) VALUES (?, ?, ?)", (guild.id, uid, key))
+    _db.conn.commit()
+    hub = guild.get_channel(HUB_CHANNEL_ID)
+    if hub:
+        try:
+            await hub.send(f"🏆 **Weekly winner!** <@{uid}> reached **Wave {waves}** in Endless and won the "
+                           f"{tower_icon(guild, key)} **{TOWERS[key]['name']}**!",
+                           allowed_mentions=discord.AllowedMentions(users=True))
+        except discord.HTTPException as error:
+            print(f"TDS weekly winner message failed: {error!r}")
+
+
+async def weekly_loop(guild):
+    while True:
+        try:
+            await award_last_week(guild)
+        except Exception as error:
+            print(f"TDS weekly reward failed: {error!r}")
+        await asyncio.sleep(600)
+
+
 # ---------------- hub ----------------
 class HubView(discord.ui.View):
     def __init__(self):
@@ -1179,6 +1622,7 @@ class HubView(discord.ui.View):
         button(self, "NIKO'S SHOP", self.shop, discord.ButtonStyle.primary, custom_id="nsd_shop")
         button(self, "PANCAKES INTO MUPS", self.exchange, custom_id="nsd_exchange")
         button(self, "GUIDE", self.guide, custom_id="nsd_guide", row=1, emoji="📖")
+        button(self, "ENDLESS LEADERBOARD", self.leaderboard, custom_id="nsd_leaderboard", row=1, emoji="🏆")
 
     async def start(self, i):
         game = GAMES.get((i.guild.id, i.user.id))
@@ -1195,6 +1639,10 @@ class HubView(discord.ui.View):
     async def guide(self, i):
         await i.response.send_message(embed=guide_embed(i.guild, "play"), view=GuideView(i.user.id), ephemeral=True)
 
+    async def leaderboard(self, i):
+        await i.response.send_message(embed=leaderboard_embed(i.guild, i.user.id, "week"),
+                                      view=LeaderboardView(i.user.id, "week"), ephemeral=True)
+
     async def exchange(self, i):
         await i.response.send_message(embed=ExchangeView.embed(i.guild, i.user.id), view=ExchangeView(i.user.id), ephemeral=True)
 
@@ -1205,8 +1653,9 @@ def hub_embed(guild) -> discord.Embed:
             "**ABOUT --**\n"
             "*NSD (Niko's Slime Defense) is a wave defense minigame where you defend your base "
             "against evil slimes! You can buy new towers and upgrades which will increase your chances to win! "
-            "Currently there are 4 modes: EASY / MEDIUM / HARD / ENDLESS. You can play all of them! "
-            "Classic modes (Easy, Medium, Hard) give you a bigger reward after completion!*\n\n"
+            "Currently there are 4 modes: EASY / MEDIUM / HARD / ENDLESS and 3 maps. You can play all of them! "
+            "Classic modes (Easy, Medium, Hard) give you a bigger reward after completion, "
+            "and every map changes your reward! The best Endless player of the week wins a special tower!*\n\n"
             "**Click the buttons below to start a game, open the shop or more!**")
     # custom emojis don't render in embed titles reliably, so the heading lives in the description
     heading = f"## {slime_icon(guild, 'classic')} NIKO'S SLIME DEFENSE {niko(guild)}\n\n"
@@ -1223,6 +1672,7 @@ async def on_ready(guild):
         return
     _ready_once = True
     _client.add_view(HistoryView())
+    asyncio.create_task(weekly_loop(guild))
     # matches do not survive a restart: remove their leftover channels
     for (channel_id,) in _db.conn.execute("SELECT channel_id FROM tds_channels").fetchall():
         channel = guild.get_channel(channel_id)

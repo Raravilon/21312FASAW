@@ -26,7 +26,7 @@ MAPS = {
     "hard":   {"name": "Hard Map",   "dirt": 2, "grass": 5, "reward": 1.5},
 }
 DEFAULT_MAP = "medium"
-DIRT_LABEL = "- Inactive (Dirt)"
+DIRT_LABEL = "-"
 
 # Endless Leaderboard: only matches on this map count (None = every map counts)
 LEADERBOARD_MAP = "hard"

@@ -60,6 +60,14 @@ TOWERS = {
                   "trap": {"kill_hp": 500, "boss_damage": 300}},
     "triple":    {"name": "Triple Cannon", "emoji": "Triple_cannon", "fallback": "🟠", "damage": 10, "cooldown": 4.0,
                   "shots": 3, "pierce": 3, "hp": 30, "cost": 800, "price": 1200, "freeze": 0.0},
+    "splinker":  {"name": "Splinker", "emoji": "Splinker", "fallback": "💦", "damage": 1, "cooldown": 1.0,
+                  "hp": 10, "cost": 150, "price": 500, "freeze": 0.0, "water": {"up": 1, "down": 1, "slow": 2}},
+    # Endless rewards (not sold): given for clearing the "milestone" wave
+    "master":    {"name": "Master Splinker", "emoji": "MasterSplinker", "fallback": "🌊", "damage": 4, "cooldown": 1.0,
+                  "hp": 20, "cost": 750, "price": 0, "freeze": 0.0, "reward": True, "milestone": 20,
+                  "water": {"up": 2, "down": 2, "slow": 3}},
+    "king":      {"name": "King Cannon", "emoji": "King_cannon", "fallback": "👑", "damage": 300, "cooldown": 6.0,
+                  "hp": 120, "cost": 1200, "price": 0, "freeze": 0.0, "reward": True, "milestone": 40},
     # weekly reward (not sold): the Endless Leaderboard winner gets it
     "tree":      {"name": "Christmas Tree", "emoji": "Christmas_Tree", "fallback": "🎄", "damage": 0, "cooldown": 0.0,
                   "hp": 60, "cost": 550, "price": 0, "freeze": 0.0, "reward": True,
@@ -83,10 +91,10 @@ SLIMES = {
     "golden": {"name": "Golden Slime", "emoji": "Gold_slime", "fallback": "🟨", "hp": 60, "speed": 1.5,
                "damage": 3, "attack_every": 1.0, "base_damage": 3, "reward": 250, "freeze_immune": False},
     "toughice": {"name": "Tough Ice Slime", "emoji": "ToughIce_slime", "fallback": "🧊", "hp": 30, "speed": 2.5,
-                 "damage": 5, "attack_every": 1.0, "base_damage": 5, "reward": 50, "freeze_immune": True, "max_hit": 3},
+                 "damage": 5, "attack_every": 1.0, "base_damage": 5, "reward": 50, "freeze_immune": True, "max_hit": 6},
     "necro": {"name": "Necromancer Slime", "emoji": "Necro_slime", "fallback": "💀", "hp": 220, "speed": 3.0,
               "damage": 5, "attack_every": 1.0, "base_damage": 5, "reward": 80, "freeze_immune": False, "summons": True},
-    "copier": {"name": "Copier Slime", "emoji": "copier_sime", "fallback": "🪞", "hp": 160, "speed": 3.5,
+    "copier": {"name": "Copier Slime", "emoji": "copier_sime", "fallback": "🪞", "hp": 115, "speed": 3.5,
                "damage": 6, "attack_every": 1.0, "base_damage": 6, "reward": 120, "freeze_immune": False, "copies": True},
 }
 # new enemies: kind -> (biggest share of a wave, most per wave)
@@ -108,7 +116,7 @@ MODES = {
     "medium":  {"name": "Medium", "waves": 15, "big": 5, "enchanted": 9, "toughice": None, "necro": 12, "copier": None,
                 "growth": 0.02, "grow_after": 8,
                 "win_pancakes": 250, "win_xp": 250, "per_wave": 8},
-    "hard":    {"name": "Hard", "waves": 20, "big": 4, "enchanted": 7, "toughice": 9, "necro": 12, "copier": 15,
+    "hard":    {"name": "Hard", "waves": 20, "big": 4, "enchanted": 7, "toughice": 9, "necro": 12, "copier": 16, "copier_max": 1,
                 "growth": 0.04, "grow_after": 8,
                 "win_pancakes": 500, "win_xp": 500, "per_wave": 12},
     "endless": {"name": "Endless", "waves": None, "big": 6, "enchanted": 10, "toughice": 12, "necro": 15, "copier": 18,
@@ -141,16 +149,13 @@ EXCHANGE = {
 COLOUR = 0xF2B866
 
 # news block under the hub message: change both when something new is released
-UPDATE_TIME = 1796433000           # unix time, Discord shows it as "2 days ago"
+UPDATE_TIME = 1796486640           # unix time, Discord shows it as "2 days ago"
 UPDATE_NOTES = [
-    "Maps: Easy / Medium / Hard, each changes your reward",
-    "Endless Leaderboard: weekly + All Time, the weekly winner gets a reward tower",
-    "New towers: Festive Box, Syrup Trap, Triple Cannon",
-    "Golden Slime & Golden Bait",
-    "Ice Cannon is cheaper (500 Pancakes)",
-    "Fixed matches that froze",
-    "New enemies: Tough Ice, Necromancer and Copier Slime",
-    "Double Cannon rework: slower, stronger shots, more health",
+    "New towers: Splinker, Master Splinker, King Cannon",
+    "New water tiles that slow slimes down",
+    "Endless rewards: clear wave 20 and wave 40",
+    "Tough Ice Slime nerf: takes up to 6 damage per volley",
+    "Copier Slime nerf: less health, comes later in Hard",
 ]
 
 _client = None
@@ -383,6 +388,45 @@ class Slime:
         return bool(SLIMES[self.kind].get("copies")) and self.age % SHIELD_EVERY >= SHIELD_EVERY - SHIELD_TIME
 
 
+def water_slow(towers, col, row) -> int:
+    """How many times slower a slime is on this cell (0 = no water). Overlapping zones don't stack."""
+    best = 0
+    for (c, r), tower in towers.items():
+        zone = TOWERS[tower.key].get("water")
+        if zone and abs(col - c) <= 1 and r - zone["down"] <= row <= r + zone["up"]:
+            best = max(best, zone["slow"])
+    return best
+
+
+def map_counts_for(wave, map_key) -> bool:
+    """Endless rewards: up to wave 30 on any map, 31-60 on Medium or Hard Map, above 60 only on Hard Map."""
+    if wave <= 30:
+        return True
+    if wave <= 60:
+        return map_key in ("medium", "hard")
+    return map_key == "hard"
+
+
+def milestone_text(key) -> str:
+    wave = TOWERS[key]["milestone"]
+    where = "any map" if wave <= 30 else "Medium or Hard Map" if wave <= 60 else "Hard Map only"
+    return f"clear wave {wave} in Endless ({where})"
+
+
+def unlock_milestones(gid, uid, engine) -> list[str]:
+    """Gives every Endless reward tower this match has earned and returns the new ones."""
+    if engine.mode != "endless":
+        return []
+    new = []
+    for key, spec in TOWERS.items():
+        wave = spec.get("milestone")
+        if wave and engine.cleared >= wave and map_counts_for(wave, engine.map_key) and key not in owned_towers(gid, uid):
+            _db.conn.execute("INSERT OR IGNORE INTO tds_towers (guild_id, user_id, tower) VALUES (?, ?, ?)", (gid, uid, key))
+            _db.conn.commit()
+            new.append(key)
+    return new
+
+
 class Snapshot:
     """How the field looked at the end of one wave (used by the match history)."""
 
@@ -442,7 +486,7 @@ class Engine:
             first = mode[kind]
             if first and wave >= first:
                 part = min(share, 0.06 + 0.02 * (wave - first))
-                counts[kind] = max(1, min(most, int(total * part)))
+                counts[kind] = max(1, min(mode.get(f"{kind}_max", most), int(total * part)))
         counts["classic"] = max(0, total - sum(counts.values()))
         if self.has_boss(wave):
             counts["mega"] = 1
@@ -545,6 +589,7 @@ class Engine:
         if key not in self.loadout: return "That tower is not in your bag."
         if not (0 <= col < COLS and 0 <= row < self.grass): return "You can't build there."
         if (col, row) in self.towers or self.slime_at(col, row): return "That spot is taken!"
+        if water_slow(self.towers, col, row): return "You can't build on water!"
         if self.used_slots() >= self.tower_limit: return f"Tower limit reached ({self.tower_limit})!"
         cost = TOWERS[key]["cost"]
         if self.burgers < cost: return f"Not enough burgers! You need {cost}."
@@ -656,10 +701,17 @@ class Engine:
             tower.wait = max(0.0, tower.wait - dt)
             if tower.wait > 0:
                 continue
-            targets = sorted((s for s in self.slimes if s.col == col and s.row > row and s.hp > 0), key=lambda s: s.row)
+            zone = spec.get("water")
+            if zone:                                             # Splinkers spray everything in their water
+                targets = [s for s in self.slimes if s.hp > 0 and abs(s.col - col) <= 1
+                           and row - zone["down"] <= s.row <= row + zone["up"]]
+                reach = len(targets)
+            else:
+                targets = sorted((s for s in self.slimes if s.col == col and s.row > row and s.hp > 0), key=lambda s: s.row)
+                reach = spec.get("pierce", 1)
             if targets:
                 shots = spec.get("shots", 1)
-                for target in targets[:spec.get("pierce", 1)]:
+                for target in targets[:reach]:
                     if target.shielded:                              # the Copier throws the volley back
                         tower.hp -= spec["damage"] * shots
                         continue
@@ -694,8 +746,9 @@ class Engine:
                     if tower.hp <= 0:
                         self.break_tower(below)
                 continue
-            s.move = min(s.move + dt, spec["speed"])
-            if s.move < spec["speed"]:
+            need = spec["speed"] * (water_slow(self.towers, s.col, s.row) or 1)     # water slows down
+            s.move = min(s.move + dt, need)
+            if s.move < need:
                 continue
             if s.row == 0:
                 self.slimes.remove(s)
@@ -747,6 +800,8 @@ def draw_board(guild, e) -> str:
             s = e.slime_at(col, row)
             t = e.towers.get((col, row))
             ground = grass if row < e.grass else dirt_icon
+            if water_slow(e.towers, col, row):
+                ground = em(guild, "Water", "🟦")
             cells.append(slime_icon(guild, s.kind) if s else tower_icon(guild, t.key) if t else ground)
         label = f"**{ROW_LETTERS[row]}**" if row < e.grass else DIRT_LABEL
         lines.append("".join(cells) + f"  {label}")
@@ -869,6 +924,8 @@ class Game:
                     self.last_action = time.time()
                     if self.engine.step() or not self.engine.in_wave:
                         self.dirty = True
+                    if not self.engine.in_wave:
+                        await self.announce_rewards()
                 elif time.time() - self.last_action > IDLE_LIMIT:
                     await self.finish(forced=True)
                     return
@@ -882,6 +939,14 @@ class Game:
         except Exception as error:                      # never leave a stuck match behind
             print(f"TDS match crashed: {error!r}")
             await self.finish(forced=True)
+
+    async def announce_rewards(self):
+        for key in unlock_milestones(*self.key, self.engine):
+            try:
+                await self.channel.send(f"🎉 {self.member.mention} unlocked **{TOWERS[key]['name']}** "
+                                        f"{tower_icon(self.guild, key)}! You can take it into your next match.")
+            except discord.HTTPException as error:
+                print(f"TDS reward message failed: {error!r}")
 
     async def set_paused(self, value: bool):
         self.paused = value
@@ -1169,7 +1234,7 @@ class PickTowerView(OwnedView):
         else:
             spots = list(range(e.grass - 1, -1, -1))
             for n, r in enumerate(spots):
-                taken = not e.is_free(col, r)
+                taken = not e.is_free(col, r) or bool(water_slow(e.towers, col, r))
                 button(self, f"{col + 1}{ROW_LETTERS[r]}", self.build(r), discord.ButtonStyle.success,
                        row=n // 5, disabled=taken)
             button(self, "Back", self.go(tower=tower), row=len(spots) // 5)
@@ -1274,7 +1339,9 @@ class StartView(OwnedView):
         names = ", ".join(TOWERS[k]["name"] for k in self.towers)
         return (f"**New match**\nMode: **{MODES[self.mode]['name']}**\n"
                 f"Map: **{MAPS[self.map]['name']}** (reward x{MAPS[self.map]['reward']:g})\nSpeed: **x{self.speed}**\n"
-                f"Tower bag ({len(self.towers)}/{self.bag}): **{names}**")
+                f"Tower bag ({len(self.towers)}/{self.bag}): **{names}**"
+                + ("".join(f"\nReward: **{t['name']}**, {milestone_text(k)}" for k, t in TOWERS.items()
+                           if t.get("milestone") and k not in self.owned) if self.mode == "endless" else ""))
 
     async def confirm(self, i):
         key = (i.guild.id, i.user.id)
@@ -1331,6 +1398,10 @@ def tower_specs(key) -> list[str]:
         lines.append(f"✨ Spec: freezes an enemy for {t['freeze']:g}s (at x1 speed), not Enchanted Slimes")
     if t.get("pierce"):
         lines.append(f"✨ Spec: every shot goes through up to {t['pierce']} enemies")
+    if t.get("water"):
+        w = t["water"]
+        lines.append(f"✨ Spec: makes 3x{w['up'] + w['down'] + 1} water around it, hurts every enemy in it and makes them "
+                     f"{w['slow']}x slower. You can't build on water")
     if t.get("blocks"):
         lines.append("✨ Spec: blocks slimes")
     if t.get("explode"):
@@ -1585,7 +1656,9 @@ def guide_embed(guild, tab) -> discord.Embed:
                 continue
             icon = tower_icon(guild, key)
             text = f"{icon} **{tower['name']}** {icon}\n" + tower_stat_lines(guild, key).rstrip("\n")
-            if tower.get("reward"):
+            if tower.get("milestone"):
+                text += f"\n🎁 *Endless reward: {milestone_text(key)}, not sold*"
+            elif tower.get("reward"):
                 text += "\n🎁 *Weekly reward for the best Endless player, not sold*"
             parts.append(text)
     elif tab == "modes":
@@ -1595,8 +1668,10 @@ def guide_embed(guild, tab) -> discord.Embed:
                 parts.append(f"**{mode['name']}**\n{mode['waves']} waves{boss}\n"
                              f"Reward: {mode['win_pancakes']} {pancake(guild)} for a win")
             else:
+                gifts = "".join(f"\n{tower_icon(guild, k)} {t['name']}: {milestone_text(k)}"
+                                for k, t in TOWERS.items() if t.get("milestone"))
                 parts.append(f"**{mode['name']}**\nNever ends, boss every {ENDLESS_BOSS_EVERY} waves\n"
-                             f"Reward: {mode['per_wave']} {pancake(guild)} per cleared wave")
+                             f"Reward: {mode['per_wave']} {pancake(guild)} per cleared wave{gifts}")
     elif tab == "maps":
         for key, m in MAPS.items():
             parts.append(f"**{m['name']}**\n{m['grass']} rows to build on (A-{ROW_LETTERS[m['grass'] - 1]}) + {m['dirt']} dirt rows\n"

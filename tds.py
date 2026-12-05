@@ -48,8 +48,8 @@ TOWERS = {
                   "hp": 20, "cost": 150, "price": 0, "freeze": 0.0},
     "cardboard": {"name": "Cardboard Box", "emoji": "Cardboardbox", "fallback": "📦", "damage": 0, "cooldown": 0.0,
                   "hp": 100, "cost": 200, "price": 300, "freeze": 0.0, "blocks": True},
-    "double":    {"name": "Double Cannon", "emoji": "DoubleCannon", "fallback": "🔫", "damage": 5, "cooldown": 1.0,
-                  "shots": 2, "hp": 30, "cost": 300, "price": 500, "freeze": 0.0},
+    "double":    {"name": "Double Cannon", "emoji": "DoubleCannon", "fallback": "🔫", "damage": 9, "cooldown": 2.5,
+                  "shots": 2, "hp": 45, "cost": 450, "price": 500, "freeze": 0.0},
     "ice":       {"name": "Ice Cannon", "emoji": "ice_cannon", "fallback": "❄️", "damage": 1, "cooldown": 6.0,
                   "hp": 20, "cost": 150, "price": 500, "freeze": 3.0},
     "festive":   {"name": "Festive Box", "emoji": "Festive_Box", "fallback": "🎁", "damage": 0, "cooldown": 0.0,
@@ -84,14 +84,16 @@ SLIMES = {
                "damage": 3, "attack_every": 1.0, "base_damage": 3, "reward": 250, "freeze_immune": False},
     "toughice": {"name": "Tough Ice Slime", "emoji": "ToughIce_slime", "fallback": "🧊", "hp": 30, "speed": 2.5,
                  "damage": 5, "attack_every": 1.0, "base_damage": 5, "reward": 50, "freeze_immune": True, "max_hit": 3},
-    "necro": {"name": "Necromancer Slime", "emoji": "Necro_slime", "fallback": "💀", "hp": 120, "speed": 3.0,
+    "necro": {"name": "Necromancer Slime", "emoji": "Necro_slime", "fallback": "💀", "hp": 220, "speed": 3.0,
               "damage": 5, "attack_every": 1.0, "base_damage": 5, "reward": 80, "freeze_immune": False, "summons": True},
-    "copier": {"name": "Copier Slime", "emoji": "copier_sime", "fallback": "🪞", "hp": 220, "speed": 3.5,
+    "copier": {"name": "Copier Slime", "emoji": "copier_sime", "fallback": "🪞", "hp": 160, "speed": 3.5,
                "damage": 6, "attack_every": 1.0, "base_damage": 6, "reward": 120, "freeze_immune": False, "copies": True},
 }
 # new enemies: kind -> (biggest share of a wave, most per wave)
 SPECIAL_LIMITS = {"toughice": (0.15, 5), "necro": (0.08, 2), "copier": (0.10, 2)}
-EVIL_HP = 2                        # an evil copy has the HP of the copied tower times this
+SHIELD_EVERY = 5.0                 # Copier: one shield cycle in seconds ...
+SHIELD_TIME = 2.0                  # ... the last part of it the shield is up and reflects shots
+COPIER_CLONES = 2                  # copies of the slime ahead that appear when a Copier dies
 MEDIUM_BOSS_HP = 350
 BOSS_FREEZE = 0.5                  # freezing lasts half as long on the Mega Cube
 BOSS_CHILDREN = 3                  # Big Slimes that come out of a dying Mega Cube (not on Medium)
@@ -148,6 +150,7 @@ UPDATE_NOTES = [
     "Ice Cannon is cheaper (500 Pancakes)",
     "Fixed matches that froze",
     "New enemies: Tough Ice, Necromancer and Copier Slime",
+    "Double Cannon rework: slower, stronger shots, more health",
 ]
 
 _client = None
@@ -372,16 +375,12 @@ class Slime:
         self.attack = 0.0
         self.frozen = 0.0
         self.summoned = False                       # Necromancer: calls helpers only once
-        self.killer = None                          # tower that shot it last (the Copier turns into it)
+        self.age = 0.0                              # drives the Copier's shield
+        self.ahead = None                           # kind that appeared before it
 
-
-class Evil:
-    """The evil copy a Copier Slime leaves behind: it shoots OUR towers below it."""
-
-    def __init__(self, key, hp=None):
-        self.key = key
-        self.hp = TOWERS[key]["hp"] * EVIL_HP if hp is None else hp
-        self.wait = TOWERS[key]["cooldown"]
+    @property
+    def shielded(self):
+        return bool(SLIMES[self.kind].get("copies")) and self.age % SHIELD_EVERY >= SHIELD_EVERY - SHIELD_TIME
 
 
 class Snapshot:
@@ -392,7 +391,6 @@ class Snapshot:
         self.rows, self.grass = e.rows, e.grass
         self.towers = {spot: Tower(t.key, t.hp) for spot, t in e.towers.items()}
         self.slimes = [Slime(s.kind, s.col, s.hp, s.row) for s in e.slimes]
-        self.evils = {spot: Evil(x.key, x.hp) for spot, x in e.evils.items()}
 
     def slime_at(self, col, row):
         return next((s for s in self.slimes if s.col == col and s.row == row), None)
@@ -412,7 +410,7 @@ class Engine:
         self.burgers = START_BURGERS
         self.towers: dict[tuple[int, int], Tower] = {}      # (col, row)
         self.slimes: list[Slime] = []
-        self.evils: dict[tuple[int, int], Evil] = {}        # (col, row), stay until shot down
+        self.last_spawned = None
         self.wave = 0
         self.cleared = 0
         self.in_wave = False
@@ -489,16 +487,29 @@ class Engine:
         return sum(1 for t in self.towers.values() if not TOWERS[t.key].get("hidden"))
 
     def is_free(self, col, row) -> bool:
-        return not self.slime_at(col, row) and (col, row) not in self.towers and (col, row) not in self.evils
+        return not self.slime_at(col, row) and (col, row) not in self.towers
+
+    def appear(self, kind, col, row):
+        """A new slime on this spot, or later from the top if there is no room."""
+        if 0 <= col < COLS and self.is_free(col, row):
+            self.slimes.append(Slime(kind, col, self.slime_hp(kind, self.wave), row))
+        else:
+            self.queue.append(kind)
 
     def summon(self, caller):
-        """Necromancer: one Classic Slime on the left and one on the right (or from the top if there is no room)."""
+        """Necromancer: a Big Slime on one side and a Classic or Tough Ice Slime on the other."""
         caller.summoned = True
-        for col in (caller.col - 1, caller.col + 1):
-            if 0 <= col < COLS and self.is_free(col, caller.row):
-                self.slimes.append(Slime("classic", col, self.slime_hp("classic", self.wave), caller.row))
-            else:
-                self.queue.append("classic")
+        sides = [caller.col - 1, caller.col + 1]
+        random.shuffle(sides)
+        for kind, col in zip(("big", random.choice(("classic", "toughice"))), sides):
+            self.appear(kind, col, caller.row)
+
+    def kind_ahead(self, copier):
+        """The slime in front of the Copier (same column), else the one that appeared before it."""
+        below = [s for s in self.slimes if s is not copier and s.col == copier.col and s.row < copier.row]
+        kind = max(below, key=lambda s: s.row).kind if below else copier.ahead
+        # bosses, Golden Slimes and Copiers are never copied
+        return "classic" if kind in (None, "mega", "golden", "copier") else kind
 
     def break_tower(self, spot):
         tower = self.towers.pop(spot)
@@ -533,7 +544,7 @@ class Engine:
         if self.result: return "The match is over."
         if key not in self.loadout: return "That tower is not in your bag."
         if not (0 <= col < COLS and 0 <= row < self.grass): return "You can't build there."
-        if (col, row) in self.towers or (col, row) in self.evils or self.slime_at(col, row): return "That spot is taken!"
+        if (col, row) in self.towers or self.slime_at(col, row): return "That spot is taken!"
         if self.used_slots() >= self.tower_limit: return f"Tower limit reached ({self.tower_limit})!"
         cost = TOWERS[key]["cost"]
         if self.burgers < cost: return f"Not enough burgers! You need {cost}."
@@ -550,14 +561,15 @@ class Engine:
         dead = [s for s in self.slimes if s.hp <= 0]
         if not dead:
             return bool(callers)
+        clones = [(s, self.kind_ahead(s)) for s in dead if SLIMES[s.kind].get("copies")]
         self.slimes = [s for s in self.slimes if s.hp > 0]
         self.burgers += sum(SLIMES[s.kind]["reward"] for s in dead)
         for boss in [s for s in dead if s.kind == "mega" and self.mode != "medium"]:
             self.split(boss)
-        for s in dead:
-            spot = (s.col, s.row)
-            if SLIMES[s.kind].get("copies") and s.killer and spot not in self.towers and spot not in self.evils:
-                self.evils[spot] = Evil(s.killer)
+        for copier, kind in clones:
+            side = copier.col + 1 if copier.col + 1 < COLS else copier.col - 1
+            for col in (copier.col, side)[:COPIER_CLONES]:
+                self.appear(kind, col, copier.row)
         return True
 
     def explode(self, col, row, spec):
@@ -565,7 +577,6 @@ class Engine:
         hit = [s for s in self.slimes if s.hp > 0 and abs(s.col - col) <= 1 and abs(s.row - row) <= 1]
         for s in hit:
             s.hp -= spec["damage"]
-            s.killer = None
         for s in sorted((s for s in hit if s.hp > 0), key=lambda s: -s.row):      # the top ones go first
             for _ in range(spec["push"]):
                 spot = (s.col, s.row + 1)
@@ -577,7 +588,6 @@ class Engine:
     def trigger_trap(self, slime, col, row):
         spec = TOWERS[self.towers[(col, row)].key]["trap"]
         del self.towers[(col, row)]                          # one use
-        slime.killer = None
         if slime.hp <= spec["kill_hp"]:
             slime.hp = 0
         else:
@@ -592,7 +602,7 @@ class Engine:
             near = [COLS - 1, COLS - 2, COLS - 3]
         cols = set(near[:3])
         targets = [s for s in self.slimes if s.hp > 0 and s.col in cols and s.hp <= spec["max_hp"]
-                   and (s.col, s.row) not in self.towers and (s.col, s.row) not in self.evils]
+                   and (s.col, s.row) not in self.towers]
         if not targets:
             return False
         slime = random.choice(targets)
@@ -613,8 +623,15 @@ class Engine:
                 kind = self.queue.pop()
                 if kind == "classic" and random.random() < GOLDEN_CHANCE:
                     kind = "golden"
-                self.slimes.append(Slime(kind, random.choice(free), self.slime_hp(kind, self.wave), self.spawn_row))
+                newcomer = Slime(kind, random.choice(free), self.slime_hp(kind, self.wave), self.spawn_row)
+                newcomer.ahead, self.last_spawned = self.last_spawned, kind
+                self.slimes.append(newcomer)
                 self.spawn_wait = self.spawn_gap(self.wave)
+                changed = True
+        for s in self.slimes:                                    # Copier shields go up and down
+            before = s.shielded
+            s.age += dt
+            if s.shielded != before:
                 changed = True
         # towers
         for spot, tower in list(self.towers.items()):
@@ -639,39 +656,21 @@ class Engine:
             tower.wait = max(0.0, tower.wait - dt)
             if tower.wait > 0:
                 continue
-            targets = [(s.row, 0, s) for s in self.slimes if s.col == col and s.row > row and s.hp > 0]
-            targets += [(r, 1, x) for (c, r), x in self.evils.items() if c == col and r > row and x.hp > 0]
-            targets.sort(key=lambda t: t[:2])
+            targets = sorted((s for s in self.slimes if s.col == col and s.row > row and s.hp > 0), key=lambda s: s.row)
             if targets:
-                for _, evil, target in targets[:spec.get("pierce", 1)]:
-                    hit = spec["damage"]
-                    if not evil:
-                        hit = min(hit, SLIMES[target.kind].get("max_hit", hit))
-                        target.killer = tower.key
-                    target.hp -= hit * spec.get("shots", 1)
-                    if not evil and spec["freeze"] and not SLIMES[target.kind]["freeze_immune"]:
+                shots = spec.get("shots", 1)
+                for target in targets[:spec.get("pierce", 1)]:
+                    if target.shielded:                              # the Copier throws the volley back
+                        tower.hp -= spec["damage"] * shots
+                        continue
+                    volley = spec["damage"] * shots
+                    target.hp -= min(volley, SLIMES[target.kind].get("max_hit", volley))
+                    if spec["freeze"] and not SLIMES[target.kind]["freeze_immune"]:
                         target.frozen = spec["freeze"] * (BOSS_FREEZE if target.kind == "mega" else 1)
                 tower.wait = spec["cooldown"]
                 changed = True
-        for spot in [spot for spot, x in self.evils.items() if x.hp <= 0]:
-            del self.evils[spot]
-        # evil copies shoot our towers below them
-        for (col, row), evil in list(self.evils.items()):
-            spec = TOWERS[evil.key]
-            evil.wait = max(0.0, evil.wait - dt)
-            if evil.wait > 0:
-                continue
-            ours = sorted((r for (c, r), t in self.towers.items()
-                           if c == col and r < row and not TOWERS[t.key].get("trap")), reverse=True)
-            if ours:
-                for r in ours[:spec.get("pierce", 1)]:
-                    tower = self.towers.get((col, r))
-                    if tower:
-                        tower.hp -= spec["damage"] * spec.get("shots", 1)
-                        if tower.hp <= 0:
-                            self.break_tower((col, r))
-                evil.wait = spec["cooldown"]
-                changed = True
+                if tower.hp <= 0:
+                    self.break_tower(spot)
         if self.reap():
             changed = True
         # slimes move / attack (lowest first, so a queue moves smoothly)
@@ -748,8 +747,6 @@ def draw_board(guild, e) -> str:
             s = e.slime_at(col, row)
             t = e.towers.get((col, row))
             ground = grass if row < e.grass else dirt_icon
-            if (col, row) in e.evils:
-                ground = slime_icon(guild, "copier")
             cells.append(slime_icon(guild, s.kind) if s else tower_icon(guild, t.key) if t else ground)
         label = f"**{ROW_LETTERS[row]}**" if row < e.grass else DIRT_LABEL
         lines.append("".join(cells) + f"  {label}")
@@ -771,7 +768,7 @@ def match_embed(guild, game) -> discord.Embed:
                           description=text, colour=COLOUR)
     if e.slimes:
         ordered = sorted(e.slimes, key=lambda s: s.row)
-        parts = [f"`{s.col + 1}{row_label(e.grass, s.row)}` {slime_icon(guild, s.kind)} {s.hp}/{s.max_hp}{' 🧊' if s.frozen > 0 else ''}" for s in ordered[:12]]
+        parts = [f"`{s.col + 1}{row_label(e.grass, s.row)}` {slime_icon(guild, s.kind)} {s.hp}/{s.max_hp}{' 🧊' if s.frozen > 0 else ''}{' 🛡️' if s.shielded else ''}" for s in ordered[:12]]
         if len(ordered) > 12:
             parts.append(f"+{len(ordered) - 12} more")
         embed.add_field(name=f"{slime_icon(guild, 'classic')} Slime HP", value=" · ".join(parts), inline=False)
@@ -780,10 +777,6 @@ def match_embed(guild, game) -> discord.Embed:
                  for (c, r), t in sorted(e.towers.items())]
         value = " · ".join(parts)
         embed.add_field(name="Tower HP", value=value if len(value) <= 1024 else value[:1000].rsplit(" · ", 1)[0] + " …", inline=False)
-    if e.evils:
-        parts = [f"`{c + 1}{row_label(e.grass, r)}` {tower_icon(guild, x.key)} {x.hp}" for (c, r), x in sorted(e.evils.items())]
-        embed.add_field(name=f"{slime_icon(guild, 'copier')} Evil copies (shoot your towers!)",
-                        value=" · ".join(parts[:12]), inline=False)
     if game.paused:
         status = "⏸️ Paused"
     elif e.in_wave:
@@ -1578,12 +1571,12 @@ def guide_embed(guild, tab) -> discord.Embed:
                 text += (f"\n✨ *Rare: {round(GOLDEN_CHANCE * 100)}% chance to take the place of a Classic Slime. "
                          f"Gives {slime['reward']} burgers! You can also call it with the Golden Bait*")
             if "max_hit" in slime:
-                text += f"\n✨ *Takes at most {slime['max_hit']} damage per shot*"
+                text += f"\n✨ *Takes at most {slime['max_hit']} damage per volley*"
             if slime.get("summons"):
-                text += "\n✨ *At half health calls a Classic Slime on its left and right*"
+                text += "\n✨ *At half health calls a Big Slime and a Classic or Tough Ice Slime*"
             if slime.get("copies"):
-                text += (f"\n✨ *Killed by a tower, it becomes an evil copy of it (HP x{EVIL_HP}) "
-                         "that shoots your towers. Shoot it down from below!*")
+                text += (f"\n✨ *Every {SHIELD_EVERY:g}s raises a shield for {SHIELD_TIME:g}s that throws shots back. "
+                         f"When it dies, {COPIER_CLONES} copies of the slime ahead of it appear*")
             parts.append(text)
         parts.append("*Health is the starting value, it grows in later waves.*")
     elif tab == "towers":

@@ -36,7 +36,10 @@ DIRT_LABEL = "-"
 # Endless Leaderboard: only matches on this map count (None = every map counts)
 LEADERBOARD_MAP = "hard"
 # the weekly winner gets the reward tower of that week, the list repeats
-REWARD_ROTATION = ["tree"]
+REWARD_ROTATION = ["tree", "template"]     # week 2026-W49 = tree, then they take turns
+ROTATION_START = (2026, 49)
+AUTO_DELAY = 5                     # seconds before the next wave when Auto-start is on
+RADAR_RANGE = 4                    # the Radar lights 9x9 (4 cells each side)
 GOLDEN_CHANCE = 0.03               # chance that a Classic Slime spawns as a Golden Slime
 
 # ---- Christmas event (mode "christmas" always uses the Snow Map) ----
@@ -79,12 +82,12 @@ TOWERS = {
                   "shots": 3, "pierce": 3, "hp": 30, "cost": 800, "price": 1200, "freeze": 0.0},
     "splinker":  {"name": "Splinker", "emoji": "Splinker", "fallback": "💦", "damage": 1, "cooldown": 1.0,
                   "hp": 10, "cost": 150, "price": 500, "freeze": 0.0, "water": {"up": 1, "down": 1, "slow": 2}},
-    "radar":     {"name": "Radar", "emoji": "Radar", "fallback": "📡", "damage": 0, "cooldown": 0.0,
-                  "hp": 10, "cost": 650, "price": 800, "freeze": 0.0, "max": 1, "radar": True},
+    "radar":     {"name": "Radar", "emoji": "radar", "fallback": "📡", "damage": 20, "cooldown": 10.0,
+                  "hp": 450, "cost": 2500, "price": 800, "freeze": 0.0, "max": 1, "radar": True},
     # Endless rewards (not sold): given for clearing the "milestone" wave
     "master":    {"name": "Master Splinker", "emoji": "MasterSplinker", "fallback": "🌊", "damage": 4, "cooldown": 1.0,
                   "hp": 20, "cost": 750, "price": 0, "freeze": 0.0, "reward": True, "milestone": 20,
-                  "water": {"up": 2, "down": 2, "slow": 3}},
+                  "water": {"up": 1, "down": 1, "slow": 3}},
     "king":      {"name": "King Cannon", "emoji": "King_cannon", "fallback": "👑", "damage": 300, "cooldown": 6.0,
                   "hp": 120, "cost": 1200, "price": 0, "freeze": 0.0, "reward": True, "milestone": 40},
     # weekly reward (not sold): the Endless Leaderboard winner gets it
@@ -92,6 +95,8 @@ TOWERS = {
                   "hp": 60, "cost": 550, "price": 0, "freeze": 0.0, "reward": True,
                   "gift": {"every": 6.0, "burgers": 35},
                   "star": {"every": 20.0, "max_hp": 1000, "share": 0.4}},
+    "template":  {"name": "Template", "emoji": "pancake", "fallback": "🥞", "damage": 5, "cooldown": 2.0,
+                  "hp": 30, "cost": 300, "price": 0, "freeze": 0.0, "reward": True},       # placeholder for next week's reward
     # made by the Christmas Tree, never in a bag or a shop
     "star":      {"name": "Star", "emoji": "Star_block", "fallback": "⭐", "damage": 0, "cooldown": 0.0,
                   "hp": 1, "cost": 0, "price": 0, "freeze": 0.0, "hidden": True, "blocks": True},
@@ -175,7 +180,7 @@ MODES = {
                  "win_pancakes": 250, "win_xp": 250, "per_wave": 8},
     "hard":     {"name": "Hard", "waves": 20, "big": 4, "enchanted": 7, "toughice": 9, "necro": 12, "copier": 16, "copier_max": 1,
                  "ice": 6, "nsmall": 8, "nbig": 13, "bosses": {10: "glumpy", 20: "mega"},
-                 "night": {"every": 3, "chance": 0.10},
+                 "night": {"chance": 0.5, "first": 2},
                  "growth": 0.04, "grow_after": 8,
                  "win_pancakes": 500, "win_xp": 500, "per_wave": 12},
     "insanity": {"name": "Insanity", "waves": 25, "big": 2, "enchanted": 3, "toughice": 4, "necro": 6, "copier": 9, "copier_max": 3,
@@ -184,17 +189,16 @@ MODES = {
                  "share_mult": 1.4, "size": (8, 2.0, 60), "gap": (0.7, 2.0, 0.07),
                  "growth": 0.06, "grow_after": 5, "boss_mult": 1.5, "start_burgers": 800,
                  "bosses": {5: "glumpy", 10: "mega", 15: "glumpy", 20: "mega", 25: ["mega", "glumpy"]},
-                 "night": {"every": 3, "chance": 0.20, "first": 3},
+                 "night": {"chance": 0.5, "first": 2},
                  "win_pancakes": 733, "win_xp": 800, "per_wave": 15},      # 733 x1.5 (Hard Map) = 1100
     "endless":  {"name": "Endless", "waves": None, "big": 6, "enchanted": 10, "toughice": 12, "necro": 15, "copier": 18,
                  "ice": 5, "bow": 6, "nsmall": 11, "nbig": 16, "gift2": 21, "frozed": 26,
-                 "night": {"every": 10, "chance": 0.40},
+                 "night": {"every": 30},
                  "growth": 0.05, "grow_after": 10,
                  "win_pancakes": 0, "win_xp": 0, "per_wave": 8},
     "christmas": {"name": "Christmas", "waves": 10, "fixed": CHRISTMAS_WAVES, "event": True,
                   "start_burgers": 1800, "size": (2, 1, 30), "gap": (0.7, 1.4, 0.07),
                   "growth": 0.03, "grow_after": 5,
-                  "night": {"every": 2, "chance": 0.25, "first": 2},
                   "win_pancakes": 0, "win_xp": 0, "per_wave": 0},
 }
 XP_PER_WAVE = 30
@@ -223,15 +227,15 @@ EXCHANGE = {
 COLOUR = 0xF2B866
 
 # news block under the hub message: change both when something new is released
-UPDATE_TIME = 1796558400           # unix time, Discord shows it as "2 days ago"
+UPDATE_TIME = 1796553084           # unix time, Discord shows it as "2 days ago"
 UPDATE_NOTES = [
-    "🎄 New event mode: Christmas! Defend the gifts on the Snow Map",
-    "😈 New mode: Insanity (25 waves)",
-    "📡 New tower: Radar, shows where the next boss comes from",
-    "🟡 New tower: Golden Gift (Christmas reward)",
-    "🌙 Night event in Hard, Insanity and Endless",
-    "New slimes: Ice, Glumpy (boss), Nighters, Gift, Bow, Frozed",
-    "Tough Ice Slime now splits into 2 Ice Slimes",
+    "Radar rework: 2500 burgers, hits every enemy and slows their next step. Lights a 9x9 area at night",
+    "Night rework: only cells around your towers are visible in the dark",
+    "Night waves: Endless every 30 waves, Hard and Insanity about half of the waves",
+    "Weekly Endless reward is given on Monday and the winner gets a DM",
+    "Christmas: slimes no longer use the two side columns",
+    "You can build on water, Master Splinker water is 3x3, Copier shield blocks water",
+    "New button: Auto-start waves",
 ]
 
 _client = None
@@ -391,7 +395,10 @@ def next_reset() -> int:
 
 
 def reward_for_week(key) -> str:
-    return REWARD_ROTATION[int(key.split("-W")[1]) % len(REWARD_ROTATION)]
+    year, week = key.split("-W")
+    now = datetime.date.fromisocalendar(int(year), int(week), 1)
+    start = datetime.date.fromisocalendar(*ROTATION_START, 1)
+    return REWARD_ROTATION[((now - start).days // 7) % len(REWARD_ROTATION)]
 
 
 def record_endless(gid, uid, waves):
@@ -523,6 +530,12 @@ def map_counts_for(wave, map_key) -> bool:
     return map_key == "hard"
 
 
+def night_text(mode) -> str:
+    cfg = mode["night"]
+    when = f"every {cfg['every']} waves" if cfg.get("every") else f"about {round(cfg.get('chance', 1) * 100)}% of the waves"
+    return f"🌙 Night: {when}. You only see around your towers (a Radar lights more)"
+
+
 def milestone_text(key) -> str:
     wave = TOWERS[key]["milestone"]
     where = "any map" if wave <= 30 else "Medium or Hard Map" if wave <= 60 else "Hard Map only"
@@ -545,12 +558,13 @@ def unlock_milestones(gid, uid, engine) -> list[str]:
 
 class Snapshot:
     """How the field looked at the end of one wave (used by the match history)."""
-    hidden_row = None                                   # history is never in the dark
+    dirt_cells = frozenset()
 
     def __init__(self, e):
         self.wave, self.base_hp = e.wave, e.base_hp
         self.rows, self.grass, self.map_key = e.rows, e.grass, e.map_key
         self.gifts = set(e.gifts)
+        self.dirt_cells = set(e.dirt_cells)
         self.towers = {spot: Tower(t.key, t.hp) for spot, t in e.towers.items()}
         self.slimes = [Slime(s.kind, s.col, s.hp, s.row) for s in e.slimes]
 
@@ -559,6 +573,9 @@ class Snapshot:
 
     def radar_alert(self):
         return None
+
+    def lit(self):
+        return None                                     # history is never in the dark
 
 
 class Engine:
@@ -595,9 +612,9 @@ class Engine:
         self.boss_cols: dict[tuple[int, int], int] = {}     # (wave, n-th boss) -> column, chosen in advance for the Radar
         self.bosses_spawned = 0
         self.night = False                                  # Night event of this wave
-        self.night_row = 0
         self.dark = 0.0                                     # darkness from Nighter Slimes, real seconds left
-        self.dark_row = 0
+        self.dirt_cells: set[tuple[int, int]] = set()       # where a Radar broke: dirt until the match ends
+        self.cols = list(range(1, COLS - 1)) if mode == "christmas" else list(range(COLS))   # where slimes may walk in
         self.gold_kills = 0                                 # kills made by towers standing on gold
 
     # ---- waves ----
@@ -660,10 +677,8 @@ class Engine:
 
     def roll_night(self):
         cfg = MODES[self.mode].get("night")
-        self.night = bool(cfg and self.wave >= cfg.get("first", 1) and self.wave % cfg["every"] == 0
-                          and random.random() < cfg["chance"])
-        if self.night:
-            self.night_row = random.randint(0, min(2, self.grass - 1))
+        self.night = bool(cfg and self.wave >= cfg.get("first", 1) and self.wave % cfg.get("every", 1) == 0
+                          and random.random() < cfg.get("chance", 1.0))
 
     def start_wave(self) -> bool:
         if self.in_wave or self.result:
@@ -682,7 +697,7 @@ class Engine:
     def boss_column(self, wave, n) -> int:
         """Column of the n-th boss of a wave. Chosen the first time somebody asks, then it never changes."""
         if (wave, n) not in self.boss_cols:
-            self.boss_cols[(wave, n)] = random.randrange(COLS)
+            self.boss_cols[(wave, n)] = random.choice(self.cols)
         return self.boss_cols[(wave, n)]
 
     def radar_alert(self):
@@ -698,18 +713,26 @@ class Engine:
 
     # ---- Night and darkness ----
     @property
-    def hidden_row(self):
-        """Cells above this row are covered (slimes there are not shown). None = everything is visible."""
-        rows = []
-        if self.night:
-            rows.append(self.night_row)
-        if self.dark > 0:
-            rows.append(self.dark_row)
-        return min(rows) if rows else None
+    def is_dark(self) -> bool:
+        return self.night or self.dark > 0
+
+    def lit(self):
+        """Cells you can see right now: None = everything. In the dark only the 3x3 around each tower
+        (9x9 around a Radar). Presents, the tree and Stars give no light."""
+        if not self.is_dark:
+            return None
+        cells = set()
+        for (c, r), tower in self.towers.items():
+            spec = TOWERS[tower.key]
+            if spec.get("hidden"):
+                continue
+            reach = RADAR_RANGE if spec.get("radar") else 1
+            for dc in range(-reach, reach + 1):
+                for dr in range(-reach, reach + 1):
+                    cells.add((c + dc, r + dr))
+        return cells
 
     def darken(self, seconds):
-        if self.dark <= 0:
-            self.dark_row = random.randint(0, min(2, self.grass - 1))
         self.dark = max(self.dark, seconds)
 
     # ---- Golden Gift ----
@@ -747,11 +770,11 @@ class Engine:
                 and (col, row) not in self.gifts and (col, row) not in self.decor)
 
     def can_build(self, col, row) -> bool:
-        return self.is_free(col, row) and buildable(self.map_key, col, row) and not water_slow(self.towers, col, row)
+        return self.is_free(col, row) and buildable(self.map_key, col, row) and (col, row) not in self.dirt_cells
 
     def appear(self, kind, col, row):
         """A new slime on this spot, or later from the top if there is no room."""
-        if 0 <= col < COLS and self.is_free(col, row):
+        if col in self.cols and self.is_free(col, row):
             self.slimes.append(Slime(kind, col, self.slime_hp(kind, self.wave), row))
         else:
             self.queue.append(kind)
@@ -778,11 +801,13 @@ class Engine:
             self.explode(*spot, spec["explode"])
         if spec.get("gold"):
             self.open_gift(spot)
+        if spec.get("radar"):
+            self.dirt_cells.add(spot)                        # a broken Radar leaves dirt
 
     def split(self, boss):
         """Big Slimes appear around a dead boss; those without a free spot come from the top."""
         hp = self.slime_hp("big", self.wave)
-        cols = [c for c in (boss.col, boss.col - 1, boss.col + 1) if 0 <= c < COLS]
+        cols = [c for c in (boss.col, boss.col - 1, boss.col + 1) if c in self.cols]
         placed = 0
         for col in cols[:BOSS_CHILDREN]:
             if self.is_free(col, boss.row):
@@ -798,7 +823,7 @@ class Engine:
             kind, n = spec["split"]
             placed = 0
             for col in (s.col, s.col + 1, s.col - 1):            # its own cell first, then the sides
-                if placed < n and 0 <= col < COLS and self.is_free(col, s.row):
+                if placed < n and col in self.cols and self.is_free(col, s.row):
                     self.slimes.append(Slime(kind, col, self.slime_hp(kind, self.wave), s.row))
                     placed += 1
             self.queue += [kind] * (n - placed)                  # no room: they come later from the top
@@ -806,7 +831,7 @@ class Engine:
             for dc in (-1, 0, 1):
                 for dr in (-1, 0, 1):
                     col, row = s.col + dc, s.row + dr
-                    if 0 <= col < COLS and 0 <= row <= self.spawn_row and self.is_free(col, row):
+                    if col in self.cols and 0 <= row <= self.spawn_row and self.is_free(col, row):
                         self.slimes.append(Slime("bow", col, self.slime_hp("bow", self.wave), row))
 
     def remove(self, col, row) -> int | None:
@@ -827,7 +852,7 @@ class Engine:
         if (col, row) in self.towers or self.slime_at(col, row) or (col, row) in self.gifts or (col, row) in self.decor:
             return "That spot is taken!"
         if not buildable(self.map_key, col, row): return "You can't build on ice!"
-        if water_slow(self.towers, col, row): return "You can't build on water!"
+        if (col, row) in self.dirt_cells: return "You can't build on dirt!"
         most = TOWERS[key].get("max")
         if most and sum(1 for t in self.towers.values() if t.key == key) >= most:
             return f"You can only have {most} {TOWERS[key]['name']} on the field!"
@@ -859,7 +884,7 @@ class Engine:
         for s in dead:
             self.on_death(s)
         for copier, kind in clones:
-            side = copier.col + 1 if copier.col + 1 < COLS else copier.col - 1
+            side = copier.col + 1 if copier.col + 1 in self.cols else copier.col - 1
             for col in (copier.col, side)[:COPIER_CLONES]:
                 self.appear(kind, col, copier.row)
         return True
@@ -920,7 +945,7 @@ class Engine:
         # spawn
         self.spawn_wait -= dt
         if self.queue and self.spawn_wait <= 0:
-            free = [c for c in range(COLS) if not self.slime_at(c, self.spawn_row)]
+            free = [c for c in self.cols if not self.slime_at(c, self.spawn_row)]
             kind = self.queue[-1]
             col = None
             if free:
@@ -970,6 +995,18 @@ class Engine:
             if tower.wait > 0:
                 continue
             on_gold = spot in gold
+            if spec.get("radar"):                                # Radar: hits the whole map, every next step takes 2x longer
+                hit = [s for s in self.slimes if s.hp > 0]
+                if hit:
+                    for target in hit:
+                        if not target.shielded:
+                            target.hp -= min(spec["damage"], SLIMES[target.kind].get("max_hit", spec["damage"]))
+                            if on_gold:
+                                target.gold_hit = True
+                        target.move -= SLIMES[target.kind]["speed"]
+                    tower.wait = spec["cooldown"] * (TOWERS["goldgift"]["gold"]["haste"] if on_gold else 1.0)
+                    changed = True
+                continue
             zone = spec.get("water")
             if zone:                                             # Splinkers spray everything in their water
                 targets = [s for s in self.slimes if s.hp > 0 and abs(s.col - col) <= 1
@@ -982,8 +1019,9 @@ class Engine:
                 shots = spec.get("shots", 1)
                 freeze = spec["freeze"] * (SNOW_FREEZE if self.map_key == "snow" else 1)
                 for target in targets[:reach]:
-                    if target.shielded:                              # the Copier throws the volley back
-                        tower.hp -= spec["damage"] * shots
+                    if target.shielded:                              # the Copier throws the volley back (water just bounces off)
+                        if not zone:
+                            tower.hp -= spec["damage"] * shots
                         continue
                     volley = spec["damage"] * shots
                     target.hp -= min(volley, SLIMES[target.kind].get("max_hit", volley))
@@ -1099,7 +1137,7 @@ def draw_board(guild, e) -> str:
     if alert:                                           # Radar: a warning above the column of the next boss
         lines.append("".join("⚠️" if c == alert[1] else "⬛" for c in range(COLS)))
     lines.append("".join(f"{n}️⃣" for n in range(1, COLS + 1)))
-    hidden_row = e.hidden_row
+    lit = e.lit()
     gold = gold_zone(e.towers, e.map_key)
     for row in range(e.rows - 1, -1, -1):
         cells = []
@@ -1108,7 +1146,9 @@ def draw_board(guild, e) -> str:
             t = e.towers.get((col, row))
             kind = terrain(e.map_key, col, row)
             ground = snow if kind == "snow" else ice if kind == "ice" else grass if row < e.grass else dirt_icon
-            if water_slow(e.towers, col, row):
+            if (col, row) in e.dirt_cells:
+                ground = dirt_icon
+            elif water_slow(e.towers, col, row):
                 ground = water
             elif (col, row) in gold:
                 ground = gold_icon
@@ -1116,8 +1156,8 @@ def draw_board(guild, e) -> str:
                 cell = tower_icon(guild, t.key)
             elif (col, row) in e.gifts:
                 cell = "🎁"
-            elif hidden_row is not None and row > hidden_row:
-                cell = hidden_icon                      # Night / darkness: slimes up here can't be seen
+            elif lit is not None and (col, row) not in lit:
+                cell = hidden_icon                      # Night / darkness: you only see around your towers
             elif s:
                 cell = slime_icon(guild, s.kind)
             elif e.map_key == "snow" and (col, row) == TREE_CELL:
@@ -1155,8 +1195,8 @@ def match_embed(guild, game) -> discord.Embed:
     alert = e.radar_alert()
     if alert:
         embed.add_field(name="📡 Radar", value=f"{SLIMES[alert[0]]['name']} is coming from column {alert[1] + 1}!", inline=False)
-    hidden_row = e.hidden_row
-    seen = [s for s in e.slimes if hidden_row is None or s.row <= hidden_row]
+    lit = e.lit()
+    seen = [s for s in e.slimes if lit is None or (s.col, s.row) in lit]
     if seen:
         ordered = sorted(seen, key=lambda s: s.row)
         parts = [f"`{s.col + 1}{row_label(e.grass, s.row)}` {slime_icon(guild, s.kind)} {s.hp}/{s.max_hp}{' 🧊' if s.frozen > 0 else ''}{' 🛡️' if s.shielded else ''}" for s in ordered[:12]]
@@ -1164,7 +1204,7 @@ def match_embed(guild, game) -> discord.Embed:
             parts.append(f"+{len(ordered) - 12} more")
         embed.add_field(name=f"{slime_icon(guild, 'classic')} Slime HP", value=" · ".join(parts), inline=False)
     elif e.slimes:
-        embed.add_field(name=f"{slime_icon(guild, 'classic')} Slime HP", value="🌙 *You can't see them in the dark...*", inline=False)
+        embed.add_field(name=f"{slime_icon(guild, 'classic')} Slime HP", value="🌙 *You can't see them in the dark... Build towers (or a Radar) to light the way*", inline=False)
     if e.towers:
         parts = [f"`{c + 1}{row_label(e.grass, r)}` {tower_icon(guild, t.key)} {'trap' if TOWERS[t.key].get('trap') else t.hp}"
                  for (c, r), t in sorted(e.towers.items())]
@@ -1178,7 +1218,8 @@ def match_embed(guild, game) -> discord.Embed:
         next_wave = e.wave + 1
         coming = ", ".join(f"{n}x {SLIMES[k]['name']} ({e.slime_hp(k, next_wave)} HP)"
                            for k, n in e.composition(next_wave).items() if n)
-        status = f"Build, then press Start wave. Next: {coming}"
+        action = f"Auto-start is on, next wave in {AUTO_DELAY}s" if game.auto else "Build, then press Start wave"
+        status = f"{action}. Next: {coming}"
     embed.set_footer(text=status[:2000])
     return embed
 
@@ -1191,6 +1232,8 @@ class Game:
         self.speed = speed
         self.member, self.guild, self.channel, self.engine = member, member.guild, channel, engine
         self.paused = False
+        self.auto = False                                # Auto-start waves
+        self.auto_left = AUTO_DELAY
         self.message = None
         self.pause_message = None
         self.dirty = False
@@ -1263,7 +1306,13 @@ class Game:
                     if self.engine.step() or not self.engine.in_wave:
                         self.dirty = True
                     if not self.engine.in_wave:
+                        self.auto_left = AUTO_DELAY
                         await self.announce_rewards()
+                elif self.auto and not self.paused and not self.engine.result:
+                    self.auto_left -= TICK / self.speed          # real seconds, whatever the speed
+                    if self.auto_left <= 0 and self.engine.start_wave():
+                        self.auto_left = AUTO_DELAY
+                        self.dirty = True
                 elif time.time() - self.last_action > IDLE_LIMIT:
                     await self.finish(forced=True)
                     return
@@ -1443,6 +1492,7 @@ class MatchView(OwnedView):
         button(self, "End match", self.end, discord.ButtonStyle.danger)
         self.bait_btn = (button(self, "Golden Bait", self.bait, discord.ButtonStyle.secondary,
                                 emoji=slime_icon(game.guild, "golden")) if has_bait(gid, uid) else None)
+        self.auto_btn = button(self, "Auto-start: OFF", self.auto)
         self.apply()
 
     def states(self):
@@ -1451,6 +1501,7 @@ class MatchView(OwnedView):
             "remove": not any(not TOWERS[t.key].get("hidden") for t in e.towers.values()),
             "start": e.in_wave or g.paused or e.result is not None,
             "pause": g.paused,
+            "auto": g.auto,
             "bait": e.bait_used or not e.in_wave or g.paused,
         }
 
@@ -1463,6 +1514,8 @@ class MatchView(OwnedView):
         self.start_btn.disabled = st["start"]
         self.pause_btn.disabled = st["pause"]
         if self.bait_btn: self.bait_btn.disabled = st["bait"]
+        self.auto_btn.label = f"Auto-start: {'ON' if st['auto'] else 'OFF'}"
+        self.auto_btn.style = discord.ButtonStyle.success if st["auto"] else discord.ButtonStyle.secondary
 
     async def place(self, i):
         if self.game.over:
@@ -1483,6 +1536,15 @@ class MatchView(OwnedView):
         if not self.game.over and not self.game.paused and self.game.engine.start_wave():
             self.game.last_action = time.time()
             self.game.request_render()
+
+    async def auto(self, i):
+        await i.response.defer()
+        if self.game.over:
+            return
+        self.game.auto = not self.game.auto
+        self.game.auto_left = AUTO_DELAY
+        self.game.last_action = time.time()
+        self.game.request_render()
 
     async def bait(self, i):
         if self.game.over or self.game.paused or not self.game.engine.summon_golden():
@@ -1777,7 +1839,7 @@ def tower_specs(key) -> list[str]:
     if t.get("water"):
         w = t["water"]
         lines.append(f"✨ Spec: makes 3x{w['up'] + w['down'] + 1} water around it, hurts every enemy in it and makes them "
-                     f"{w['slow']}x slower. You can't build on water")
+                     f"{w['slow']}x slower. Towers can be built on water, and the Copier's shield blocks it")
     if t.get("blocks"):
         lines.append("✨ Spec: blocks slimes")
     if t.get("explode"):
@@ -1789,8 +1851,10 @@ def tower_specs(key) -> list[str]:
         lines.append(f"✨ Spec: one-use pit, slimes walk into it. Takes a slime with up to {b['kill_hp']} HP, "
                      f"bigger ones (boss) lose {b['boss_damage']} HP")
     if t.get("radar"):
-        lines.append("✨ Spec: doesn't shoot. Before a boss wave it tells you which column the boss comes from "
-                     "(and puts a ⚠️ over it)")
+        lines.append(f"✨ Spec: hits every enemy on the map and makes their next step 2x longer. Lights a "
+                     f"{RADAR_RANGE * 2 + 1}x{RADAR_RANGE * 2 + 1} area in the dark. Before a boss wave it tells you which "
+                     f"column the boss comes from (and puts a ⚠️ over it). If it breaks, the cell turns into dirt "
+                     f"until the match ends")
     if t.get("gold"):
         b = t["gold"]
         lines.append(f"✨ Spec: turns the 3x3 around it into gold: towers there reload {round(1 / b['haste']):g}x faster. "
@@ -2095,15 +2159,14 @@ def guide_pages(guild, tab) -> list[str]:
                 boss = f"\nBosses: {bosses}" if bosses else ""
                 night = ""
                 if mode.get("night"):
-                    night = f"\n🌙 Night: {round(mode['night']['chance'] * 100)}% chance every {mode['night']['every']} waves"
+                    night = "\n" + night_text(mode)
                 start = f", start with {mode['start_burgers']} burgers" if mode.get("start_burgers") else ""
                 parts.append(f"**{mode['name']}**\n{mode['waves']} waves{start}{boss}{night}\n"
                              f"Reward: {mode['win_pancakes']} {pancake(guild)} for a win")
             else:
                 gifts = "".join(f"\n{tower_icon(guild, k)} {t['name']}: {milestone_text(k)}"
                                 for k, t in TOWERS.items() if t.get("milestone"))
-                night = (f"\n🌙 Night: {round(mode['night']['chance'] * 100)}% chance every {mode['night']['every']} waves"
-                         if mode.get("night") else "")
+                night = "\n" + night_text(mode) if mode.get("night") else ""
                 parts.append(f"**{mode['name']}**\nNever ends, a boss every {ENDLESS_BOSS_EVERY} waves (Glumpy and Mega Cube take turns)"
                              f"{night}\nReward: {mode['per_wave']} {pancake(guild)} per cleared wave{gifts}")
     elif tab == "maps":
@@ -2216,6 +2279,11 @@ async def award_last_week(guild):
     key = reward_for_week(last)
     _db.conn.execute("INSERT OR IGNORE INTO tds_towers (guild_id, user_id, tower) VALUES (?, ?, ?)", (guild.id, uid, key))
     _db.conn.commit()
+    try:                                                 # a DM; if DMs are closed the hub post still goes out
+        user = guild.get_member(uid) or await _client.fetch_user(uid)
+        await user.send(f"You won the {TOWERS[key]['name']}! Take it into your next match.")
+    except (discord.HTTPException, AttributeError) as error:
+        print(f"TDS weekly DM failed: {error!r}")
     hub = guild.get_channel(HUB_CHANNEL_ID)
     if hub:
         try:

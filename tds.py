@@ -45,8 +45,6 @@ MAPS = {
                "layout": ["gggkggg", "gkgggGg", "ggggggg", "gGgkggg", "ggggggg"]},
     "volcano": {"name": "Volcano",   "dirt": 2, "grass": 5, "reward": 1.5, "tier": "hard", "pace": 0.95,
                 "layout": ["nnknlkn", "nlnnnln", "knnlnnk", "nnlnnln", "nnnknnn"]},
-    "mesa":   {"name": "Mesa",      "dirt": 2, "grass": 6, "reward": 1.5, "tier": "hard",
-               "layout": ["aaaaaaa", "nknnnkn", "aaakaaa", "nnnnnnn", "akaaaka", "nnnnnnn"]},
     # event map: i = ice (slimes are faster, no building), s = snow (you can build there). Top row first.
     "snow":   {"name": "Snow Map",   "dirt": 5, "grass": 4, "reward": 1.0, "event": True, "tier": "easy",
                "layout": ["iiiiiii", "iiiiiii", "iiiiiii", "iiisiii", "iisssii",
@@ -83,7 +81,7 @@ REPEAT_SCALE = 0.5                 # every next clear of the event pays half
 EVENT_ONLY = ("bow", "frozed", "gift2")   # these slimes only come in the Christmas event and in Endless
 
 TICK = 0.5                         # seconds per game step
-RENDER_EVERY = 2.5                 # seconds between game-screen edits to reduce Discord HTTP 429s
+RENDER_EVERY = 1.1                 # seconds between message edits (Discord rate limits)
 SPEEDS = (1, 2)                    # picked before a match; balance is the same on every speed
 DEFAULT_SPEED = 2
 IDLE_LIMIT = 30 * 60               # paused / waiting this long = the match ends
@@ -264,11 +262,9 @@ UPDATE_NOTES = [
     "Christmas: slimes no longer use the two side columns",
     "You can build on water, Master Splinker water is 3x3, Copier shield blocks water",
     "New button: Auto-start waves",
-    "Co-op mode: Duo and Trio party lobbies, team chat threads, separate player wallets and team records",
-    "New Hard map: Mesa",
     "Game speed is now x1 or x2, and the start button says Create A match",
     "Map vote: after you confirm a match you pick one of 3 random maps (Skip up to 5 times, 60 seconds)",
-    "8 new maps: Forest, Desert, River, Swamp, Nether, Cave, Volcano, Mesa",
+    "7 new maps: Forest, Desert, River, Swamp, Nether, Cave, Volcano",
     "New blocks: Stone (blocks shots), Lava (40 damage per second), Leaves (hide slimes), Glowstone (light), Mud (35% slower), River water (20% slower)",
     "Christmas Tree: only 1 on the field, turns up to 3 enemies into Stars every 20s, Stars have 35% of the enemy's HP",
 ]
@@ -280,8 +276,6 @@ _find_emoji = None
 _mod_log = None
 GAMES: dict[tuple[int, int], "Game"] = {}
 STARTING: set[tuple[int, int]] = set()
-LOBBIES: dict[tuple[int, int], "Lobby"] = {}
-LOBBY_BY_PLAYER: dict[tuple[int, int], "Lobby"] = {}
 
 
 def setup(client, db, give_xp, find_emoji, mod_log):
@@ -303,11 +297,6 @@ def setup(client, db, give_xp, find_emoji, mod_log):
     c.execute("CREATE TABLE IF NOT EXISTS tds_endless (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, "
               "scope TEXT NOT NULL, best INTEGER NOT NULL, at INTEGER NOT NULL, "
               "PRIMARY KEY (guild_id, user_id, scope))")
-    c.execute("CREATE TABLE IF NOT EXISTS tds_coop_endless (guild_id INTEGER NOT NULL, party_size INTEGER NOT NULL, "
-              "team_key TEXT NOT NULL, members TEXT NOT NULL, scope TEXT NOT NULL, best INTEGER NOT NULL, at INTEGER NOT NULL, "
-              "PRIMARY KEY (guild_id, party_size, team_key, scope))")
-    c.execute("CREATE TABLE IF NOT EXISTS tds_coop_checkpoint (guild_id INTEGER NOT NULL, team_key TEXT NOT NULL, "
-              "data TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (guild_id, team_key))")
     c.execute("CREATE TABLE IF NOT EXISTS tds_flags (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, "
               "flag TEXT NOT NULL, PRIMARY KEY (guild_id, user_id, flag))")
     c.commit()
@@ -467,26 +456,6 @@ def leaderboard(gid, scope, limit=10) -> list[tuple[int, int]]:
                             "ORDER BY best DESC, at ASC LIMIT ?", (gid, scope, limit)).fetchall()
 
 
-def record_coop_endless(gid, party_size, member_ids, waves):
-    """Store the best Endless wave for a specific co-op team, separate from Solo records."""
-    team = sorted(int(uid) for uid in member_ids)
-    team_key = ",".join(str(uid) for uid in team)
-    now = int(time.time() * 1000)
-    for scope in (week_key(), "all"):
-        row = _db.conn.execute(
-            "SELECT best FROM tds_coop_endless WHERE guild_id=? AND party_size=? AND team_key=? AND scope=?",
-            (gid, party_size, team_key, scope)).fetchone()
-        if row is None:
-            _db.conn.execute("INSERT INTO tds_coop_endless "
-                             "(guild_id, party_size, team_key, members, scope, best, at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                             (gid, party_size, team_key, json.dumps(team), scope, waves, now))
-        elif waves > row[0]:
-            _db.conn.execute("UPDATE tds_coop_endless SET best=?, at=?, members=? "
-                             "WHERE guild_id=? AND party_size=? AND team_key=? AND scope=?",
-                             (waves, now, json.dumps(team), gid, party_size, team_key, scope))
-    _db.conn.commit()
-
-
 def my_rank(gid, uid, scope):
     """(best wave, place) or None."""
     row = _db.conn.execute("SELECT best, at FROM tds_endless WHERE guild_id=? AND user_id=? AND scope=?",
@@ -524,10 +493,9 @@ def row_label(grass, row) -> str:
 #  Game engine (no Discord calls in here)
 # ----------------------------------------------------------------------
 class Tower:
-    def __init__(self, key, hp=None, owner_id=None):
+    def __init__(self, key, hp=None):
         spec = TOWERS[key]
         self.key = key
-        self.owner_id = owner_id
         self.hp = spec["hp"] if hp is None else hp
         self.wait = 0.0
         self.gift_wait = spec["gift"]["every"] if "gift" in spec else 0.0
@@ -545,7 +513,6 @@ class Slime:
         self.age = 0.0                              # drives the Copier's shield
         self.ahead = None                           # kind that appeared before it
         self.gold_hit = False                       # last hit came from a tower standing on gold
-        self.reward_owner = None                    # co-op: the player whose tower dealt the last damage
 
     @property
     def shielded(self):
@@ -595,7 +562,7 @@ def gold_zone(towers, map_key) -> set:
 
 
 def map_counts_for(wave, map_key) -> bool:
-    """Endless rewards: up to wave 30 on any map, 31-60 on Medium or Hard maps, above 60 on Hard maps."""
+    """Endless rewards: up to wave 30 on any map, 31-60 on Medium or Hard Map, above 60 only on Hard Map."""
     if wave <= 30:
         return True
     tier = MAPS[map_key].get("tier")
@@ -612,7 +579,7 @@ def night_text(mode) -> str:
 
 def milestone_text(key) -> str:
     wave = TOWERS[key]["milestone"]
-    where = "any map" if wave <= 30 else "Medium or Hard maps" if wave <= 60 else "Hard maps only"
+    where = "any map" if wave <= 30 else "Medium or Hard Map" if wave <= 60 else "Hard Map only"
     return f"clear wave {wave} in Endless ({where})"
 
 
@@ -639,7 +606,7 @@ class Snapshot:
         self.rows, self.grass, self.map_key = e.rows, e.grass, e.map_key
         self.gifts = set(e.gifts)
         self.dirt_cells = set(e.dirt_cells)
-        self.towers = {spot: Tower(t.key, t.hp, getattr(t, "owner_id", None)) for spot, t in e.towers.items()}
+        self.towers = {spot: Tower(t.key, t.hp) for spot, t in e.towers.items()}
         self.slimes = [Slime(s.kind, s.col, s.hp, s.row) for s in e.slimes]
 
     def slime_at(self, col, row):
@@ -656,8 +623,7 @@ class Snapshot:
 
 
 class Engine:
-    def __init__(self, mode, loadout, upgrades, map_key=DEFAULT_MAP, owned=None, speed=1,
-                 coop_profiles=None, coop_type=1):
+    def __init__(self, mode, loadout, upgrades, map_key=DEFAULT_MAP, owned=None, speed=1):
         if mode == "christmas":
             map_key = "snow"                                # the event has its own map
         elif map_key not in MAPS or MAPS[map_key].get("event"):
@@ -677,19 +643,6 @@ class Engine:
         self.per_wave = upgrade_value("wave", upgrades["wave"])
         self.tower_limit = upgrade_value("limit", upgrades["limit"])
         self.burgers = MODES[mode].get("start_burgers", START_BURGERS)
-        self.coop_type = coop_type if coop_profiles else 1
-        self.coop_players = {int(uid): dict(profile) for uid, profile in (coop_profiles or {}).items()}
-        self.is_coop = bool(self.coop_players)
-        self.bait_used_by = set()
-        if self.is_coop:
-            # Keep the creator's legacy fields populated; all co-op actions use the relevant profile.
-            creator_id = next(iter(self.coop_players))
-            creator = self.coop_players[creator_id]
-            self.loadout = list(creator.get("loadout", self.loadout))
-            self.owned = list(creator.get("owned", self.owned))
-            self.burgers = int(creator.get("burgers", self.burgers))
-            self.per_wave = int(creator.get("per_wave", self.per_wave))
-            self.tower_limit = int(creator.get("tower_limit", self.tower_limit))
         self.towers: dict[tuple[int, int], Tower] = {}      # (col, row)
         self.slimes: list[Slime] = []
         self.gifts = set(GIFT_CELLS) if map_key == "snow" else set()      # Christmas: what you defend
@@ -711,37 +664,6 @@ class Engine:
         self.dirt_cells: set[tuple[int, int]] = set()       # where a Radar broke: dirt until the match ends
         self.cols = list(range(1, COLS - 1)) if mode == "christmas" else list(range(COLS))   # where slimes may walk in
         self.gold_kills = 0                                 # kills made by towers standing on gold
-
-    def wallet(self, owner_id=None):
-        if self.is_coop and owner_id in self.coop_players:
-            return int(self.coop_players[owner_id].get("burgers", 0))
-        return int(self.burgers)
-
-    def loadout_for(self, owner_id=None):
-        if self.is_coop and owner_id in self.coop_players:
-            return list(self.coop_players[owner_id].get("loadout", []))
-        return list(self.loadout)
-
-    def owned_for(self, owner_id=None):
-        if self.is_coop and owner_id in self.coop_players:
-            return list(self.coop_players[owner_id].get("owned", []))
-        return list(self.owned)
-
-    def limit_for(self, owner_id=None):
-        if self.is_coop and owner_id in self.coop_players:
-            return int(self.coop_players[owner_id].get("tower_limit", self.tower_limit))
-        return int(self.tower_limit)
-
-    def used_slots(self, owner_id=None) -> int:
-        """Hidden Stars do not count; in co-op each player has an independent tower limit."""
-        return sum(1 for t in self.towers.values()
-                   if not TOWERS[t.key].get("hidden") and (owner_id is None or t.owner_id == owner_id))
-
-    def add_wallet(self, owner_id, amount):
-        if self.is_coop and owner_id in self.coop_players:
-            self.coop_players[owner_id]["burgers"] = max(0, self.wallet(owner_id) + int(amount))
-        else:
-            self.burgers += int(amount)
 
     # ---- waves ----
     def slime_hp(self, kind, wave):
@@ -772,13 +694,7 @@ class Engine:
         mode = MODES[self.mode]
         fixed = mode.get("fixed")
         if fixed:
-            counts = dict(fixed[min(wave, len(fixed)) - 1])
-            if self.is_coop:
-                multiplier = 1.5 if self.coop_type == 2 else 2.0
-                for kind, count in list(counts.items()):
-                    if kind not in BOSS_KINDS:
-                        counts[kind] = math.ceil(count * multiplier)
-            return counts
+            return dict(fixed[min(wave, len(fixed)) - 1])
         total, mult = self.wave_size(wave), mode.get("share_mult", 1.0)
         counts = {}
         for kind, most in (("big", 0.30), ("enchanted", 0.30)):
@@ -801,10 +717,7 @@ class Engine:
 
     def wave_size(self, wave):
         base, step, cap = MODES[self.mode].get("size", (2, 1, 30))
-        total = min(round(base + step * wave), cap)
-        if self.is_coop:
-            total = math.ceil(total * (1.5 if self.coop_type == 2 else 2.0))
-        return total
+        return min(round(base + step * wave), cap)
 
     def spawn_gap(self, wave):
         floor, start, drop = MODES[self.mode].get("gap", (1.2, 3.5, 0.15))
@@ -902,23 +815,19 @@ class Engine:
         g = TOWERS["goldgift"]["gold"]
         return min(g["max_bonus"], g["bonus"] * (self.gold_kills // g["per_kills"]))
 
-    def open_gift(self, spot, owner_id=None):
-        """A broken Golden Gift opens and becomes a random tower owned by its player."""
+    def open_gift(self, spot):
+        """A broken Golden Gift opens and becomes a random tower of the player."""
         placed = {t.key for t in self.towers.values()}
-        pool = [k for k in self.owned_for(owner_id) if not TOWERS[k].get("hidden") and not TOWERS[k].get("gold")
+        pool = [k for k in self.owned if not TOWERS[k].get("hidden") and not TOWERS[k].get("gold")
                 and not (TOWERS[k].get("max") and k in placed)]
         if pool:
-            self.towers[spot] = Tower(random.choice(pool), owner_id=owner_id)
+            self.towers[spot] = Tower(random.choice(pool))
 
-    def summon_golden(self, owner_id=None) -> bool:
-        """Golden Bait: one bait per player in co-op, once per match in Solo."""
-        used = owner_id in self.bait_used_by if self.is_coop else self.bait_used
-        if used or not self.in_wave or self.result:
+    def summon_golden(self) -> bool:
+        """Golden Bait: the next slime of this wave is a Golden Slime (once per match, only during a wave)."""
+        if self.bait_used or not self.in_wave or self.result:
             return False
-        if self.is_coop:
-            self.bait_used_by.add(owner_id)
-        else:
-            self.bait_used = True
+        self.bait_used = True
         self.queue.append("golden")
         self.spawn_wait = 0.0
         return True
@@ -927,7 +836,9 @@ class Engine:
     def slime_at(self, col, row):
         return next((s for s in self.slimes if s.col == col and s.row == row), None)
 
-    # used_slots is defined with the co-op player helpers above.
+    def used_slots(self) -> int:
+        """Stars made by the Christmas Tree don't count for the tower limit."""
+        return sum(1 for t in self.towers.values() if not TOWERS[t.key].get("hidden"))
 
     def is_free(self, col, row) -> bool:
         return (not self.slime_at(col, row) and (col, row) not in self.towers
@@ -962,9 +873,9 @@ class Engine:
         tower = self.towers.pop(spot)
         spec = TOWERS[tower.key]
         if spec.get("explode"):
-            self.explode(*spot, spec["explode"], tower.owner_id)
+            self.explode(*spot, spec["explode"])
         if spec.get("gold"):
-            self.open_gift(spot, tower.owner_id)
+            self.open_gift(spot)
         if spec.get("radar"):
             self.dirt_cells.add(spot)                        # a broken Radar leaves dirt
 
@@ -998,23 +909,20 @@ class Engine:
                     if col in self.cols and 0 <= row <= self.spawn_row and self.is_free(col, row):
                         self.slimes.append(Slime("bow", col, self.slime_hp("bow", self.wave), row))
 
-    def remove(self, col, row, owner_id=None) -> int | None:
-        """Removes a tower; co-op players can only reclaim their own towers."""
+    def remove(self, col, row) -> int | None:
+        """Removes a tower and returns the refunded burgers (None if nothing is there)."""
         tower = self.towers.get((col, row))
         if tower is None or self.result or TOWERS[tower.key].get("hidden"):
             return None
-        if self.is_coop and tower.owner_id != owner_id:
-            return None
         del self.towers[(col, row)]
         refund = int(TOWERS[tower.key]["cost"] * REMOVE_REFUND)
-        self.add_wallet(owner_id, refund)
+        self.burgers += refund
         return refund
 
-    def place(self, key, col, row, owner_id=None) -> str | None:
+    def place(self, key, col, row) -> str | None:
         """Returns an error text, or None when the tower was placed."""
         if self.result: return "The match is over."
-        loadout = self.loadout_for(owner_id)
-        if key not in loadout: return "That tower is not in your bag."
+        if key not in self.loadout: return "That tower is not in your bag."
         if not (0 <= col < COLS and 0 <= row < self.grass): return "You can't build there."
         if (col, row) in self.towers or self.slime_at(col, row) or (col, row) in self.gifts or (col, row) in self.decor:
             return "That spot is taken!"
@@ -1024,13 +932,11 @@ class Engine:
         most = TOWERS[key].get("max")
         if most and sum(1 for t in self.towers.values() if t.key == key) >= most:
             return f"You can only have {most} {TOWERS[key]['name']} on the field!"
-        limit = self.limit_for(owner_id)
-        if self.used_slots(owner_id if self.is_coop else None) >= limit:
-            return f"Tower limit reached ({limit})!"
+        if self.used_slots() >= self.tower_limit: return f"Tower limit reached ({self.tower_limit})!"
         cost = TOWERS[key]["cost"]
-        if self.wallet(owner_id) < cost: return f"Not enough burgers! You need {cost}."
-        self.add_wallet(owner_id, -cost)
-        self.towers[(col, row)] = Tower(key, owner_id=owner_id)
+        if self.burgers < cost: return f"Not enough burgers! You need {cost}."
+        self.burgers -= cost
+        self.towers[(col, row)] = Tower(key)
         return None
 
     # ---- helpers of step() ----
@@ -1044,12 +950,7 @@ class Engine:
             return bool(callers)
         clones = [(s, self.kind_ahead(s)) for s in dead if SLIMES[s.kind].get("copies")]
         self.slimes = [s for s in self.slimes if s.hp > 0]
-        if self.is_coop:
-            for slime in dead:
-                if slime.reward_owner in self.coop_players:
-                    self.add_wallet(slime.reward_owner, SLIMES[slime.kind]["reward"])
-        else:
-            self.burgers += sum(SLIMES[s.kind]["reward"] for s in dead)
+        self.burgers += sum(SLIMES[s.kind]["reward"] for s in dead)
         self.gold_kills += sum(1 for s in dead if s.gold_hit)
         for s in dead:
             if SLIMES[s.kind].get("dark"):
@@ -1064,13 +965,11 @@ class Engine:
                 self.appear(kind, col, copier.row)
         return True
 
-    def explode(self, col, row, spec, owner_id=None):
-        """Hurts every slime in the 3x3 around a broken box; its owner gets the kill reward."""
+    def explode(self, col, row, spec):
+        """Hurts every slime in the 3x3 around a broken box, and pushes the ones that survive one cell back."""
         hit = [s for s in self.slimes if s.hp > 0 and abs(s.col - col) <= 1 and abs(s.row - row) <= 1]
         for s in hit:
             s.hp -= spec["damage"]
-            if owner_id is not None:
-                s.reward_owner = owner_id
         for s in sorted((s for s in hit if s.hp > 0), key=lambda s: -s.row):      # the top ones go first
             for _ in range(spec["push"]):
                 spot = (s.col, s.row + 1)
@@ -1080,17 +979,14 @@ class Engine:
                 s.move = 0.0
 
     def trigger_trap(self, slime, col, row):
-        trap_tower = self.towers[(col, row)]
-        spec = TOWERS[trap_tower.key]["trap"]
+        spec = TOWERS[self.towers[(col, row)].key]["trap"]
         del self.towers[(col, row)]                          # one use
-        if trap_tower.owner_id is not None:
-            slime.reward_owner = trap_tower.owner_id
         if slime.hp <= spec["kill_hp"]:
             slime.hp = 0
         else:
             slime.hp -= spec["boss_damage"]
 
-    def make_star(self, tower_col, spec, owner_id=None):
+    def make_star(self, tower_col, spec):
         """Christmas Tree: one random slime on its column or the two nearest ones turns into a Star (a wall)."""
         near = [tower_col, tower_col + 1, tower_col - 1]
         if tower_col == 0:
@@ -1108,7 +1004,7 @@ class Engine:
                 continue
             slime = random.choice(targets)
             self.slimes.remove(slime)
-            self.towers[(slime.col, slime.row)] = Tower("star", max(1, round(slime.hp * spec["share"])), owner_id)
+            self.towers[(slime.col, slime.row)] = Tower("star", max(1, round(slime.hp * spec["share"])))
             made += 1
         return made > 0
 
@@ -1178,13 +1074,13 @@ class Engine:
                 tower.gift_wait -= dt
                 if tower.gift_wait <= 0:
                     tower.gift_wait += spec["gift"]["every"]
-                    self.add_wallet(tower.owner_id, spec["gift"]["burgers"])
+                    self.burgers += spec["gift"]["burgers"]
                     changed = True
             if "star" in spec:                                   # Christmas Tree: Star
                 tower.star_wait -= dt
                 if tower.star_wait <= 0:
                     tower.star_wait += spec["star"]["every"]
-                    if self.make_star(col, spec["star"], tower.owner_id):
+                    if self.make_star(col, spec["star"]):
                         changed = True
             if not spec["damage"]:
                 continue
@@ -1198,8 +1094,6 @@ class Engine:
                     for target in hit:
                         if not target.shielded:
                             target.hp -= min(spec["damage"], SLIMES[target.kind].get("max_hit", spec["damage"]))
-                            if tower.owner_id is not None:
-                                target.reward_owner = tower.owner_id
                             if on_gold:
                                 target.gold_hit = True
                         target.move -= SLIMES[target.kind]["speed"]
@@ -1226,8 +1120,6 @@ class Engine:
                         continue
                     volley = spec["damage"] * shots
                     target.hp -= min(volley, SLIMES[target.kind].get("max_hit", volley))
-                    if tower.owner_id is not None:
-                        target.reward_owner = tower.owner_id
                     if on_gold:
                         target.gold_hit = True
                     if freeze and not SLIMES[target.kind]["freeze_immune"]:
@@ -1308,11 +1200,7 @@ class Engine:
         if not self.queue and not self.slimes:
             self.in_wave, self.night, self.dark = False, False, 0.0
             self.cleared = self.wave
-            if self.is_coop:
-                for uid, profile in self.coop_players.items():
-                    self.add_wallet(uid, profile.get("per_wave", self.per_wave))
-            else:
-                self.burgers += self.per_wave
+            self.burgers += self.per_wave
             self.history.append(Snapshot(self))
             if MODES[self.mode]["waves"] == self.wave:
                 self.result = "win"
@@ -1446,13 +1334,8 @@ def wave_label(e: Engine) -> str:
 def match_embed(guild, game) -> discord.Embed:
     e = game.engine
     text = draw_board(guild, e)
-    if game.is_coop:
-        wallets = " · ".join(f"{m.display_name}: {burger(guild)} **{e.wallet(m.id)}** ({e.used_slots(m.id)}/{e.limit_for(m.id)})"
-                             for m in game.members)
-        text += f"\n{base_text(e)}  |  WAVE **{wave_label(e)}**\n{wallets}"
-    else:
-        text += (f"\n{base_text(e)}  |  WAVE **{wave_label(e)}**  |  {burger(guild)} **{e.burgers}**"
-                 f"  |  🔒 {e.used_slots()}/{e.tower_limit}")
+    text += (f"\n{base_text(e)}  |  WAVE **{wave_label(e)}**  |  {burger(guild)} **{e.burgers}**"
+             f"  |  🔒 {e.used_slots()}/{e.tower_limit}")
     if e.night or MAPS[e.map_key].get("dark"):
         text += "  |  🌙 **NIGHT**"
     elif e.dark > 0:
@@ -1473,9 +1356,7 @@ def match_embed(guild, game) -> discord.Embed:
     elif e.slimes:
         embed.add_field(name=f"{slime_icon(guild, 'classic')} Slime HP", value="🌙 *You can't see them right now... Build towers (or a Radar) to light the way*", inline=False)
     if e.towers:
-        parts = [f"`{c + 1}{row_label(e.grass, r)}` {tower_icon(guild, t.key)} "
-                 f"{'trap' if TOWERS[t.key].get('trap') else t.hp}"
-                 f"{(' · ' + game.member_by_id[t.owner_id].display_name) if game.is_coop and t.owner_id in game.member_by_id else ''}"
+        parts = [f"`{c + 1}{row_label(e.grass, r)}` {tower_icon(guild, t.key)} {'trap' if TOWERS[t.key].get('trap') else t.hp}"
                  for (c, r), t in sorted(e.towers.items())]
         value = " · ".join(parts)
         embed.add_field(name="Tower HP", value=value if len(value) <= 1024 else value[:1000].rsplit(" · ", 1)[0] + " …", inline=False)
@@ -1497,15 +1378,9 @@ def match_embed(guild, game) -> discord.Embed:
 #  One running match
 # ----------------------------------------------------------------------
 class Game:
-    def __init__(self, member, channel, engine, speed=DEFAULT_SPEED, members=None, coop_type=1, thread=None):
+    def __init__(self, member, channel, engine, speed=DEFAULT_SPEED):
         self.speed = speed
         self.member, self.guild, self.channel, self.engine = member, member.guild, channel, engine
-        self.members = list(members or [member])
-        self.member_by_id = {m.id: m for m in self.members}
-        self.coop_type = coop_type if len(self.members) > 1 or coop_type > 1 else 1
-        self.is_coop = self.coop_type in (2, 3)
-        self.coop_reward_mult = 1.2 if self.coop_type == 2 else 1.5 if self.coop_type == 3 else 1.0
-        self.thread = thread
         self.paused = False
         self.auto = False                                # Auto-start waves
         self.auto_left = AUTO_DELAY
@@ -1605,13 +1480,12 @@ class Game:
             await self.finish(forced=True)
 
     async def announce_rewards(self):
-        for member in self.members:
-            for key in unlock_milestones(self.guild.id, member.id, self.engine):
-                try:
-                    await self.channel.send(f"🎉 {member.mention} unlocked **{TOWERS[key]['name']}** "
-                                            f"{tower_icon(self.guild, key)}! You can take it into your next match.")
-                except discord.HTTPException as error:
-                    print(f"TDS reward message failed: {error!r}")
+        for key in unlock_milestones(*self.key, self.engine):
+            try:
+                await self.channel.send(f"🎉 {self.member.mention} unlocked **{TOWERS[key]['name']}** "
+                                        f"{tower_icon(self.guild, key)}! You can take it into your next match.")
+            except discord.HTTPException as error:
+                print(f"TDS reward message failed: {error!r}")
 
     async def set_paused(self, value: bool):
         self.paused = value
@@ -1634,8 +1508,7 @@ class Game:
             if e.in_wave or not e.history:                # quit in the middle of a wave (or before the first)
                 e.history.append(Snapshot(e))
             e.result, e.in_wave = "loss", False
-        for member in self.members:
-            GAMES.pop((self.guild.id, member.id), None)
+        GAMES.pop(self.key, None)
         try:
             await self._finish_rest(e)
         except Exception as error:                       # whatever happens, the channel must still go away
@@ -1644,9 +1517,6 @@ class Game:
             asyncio.create_task(close_channel(self.channel, CLOSE_AFTER))
 
     async def _finish_rest(self, e):
-        if self.is_coop:
-            await self._finish_coop_rest(e)
-            return
         gid, uid = self.guild.id, self.member.id
         repeat = e.mode == "christmas" and has_flag(gid, uid, "christmas_clear")
         pancakes, xp, mups = e.rewards(repeat)
@@ -1721,88 +1591,6 @@ class Game:
                 print(f"TDS log failed: {error!r}")
 
 
-    async def _finish_coop_rest(self, e):
-        """Pays each co-op member independently and records a team Endless result once."""
-        gid = self.guild.id
-        payouts = []
-        for member in self.members:
-            uid = member.id
-            repeat = e.mode == "christmas" and has_flag(gid, uid, "christmas_clear")
-            pancakes, xp, mups = e.rewards(repeat)
-            pancakes = round(pancakes * self.coop_reward_mult)
-            xp = round(xp * self.coop_reward_mult)
-            mups = round(mups * self.coop_reward_mult)
-            add_pancakes(gid, uid, pancakes)
-            mark_paid(gid, uid, e.cleared)
-            if mups:
-                try: _db.add_currency(gid, uid, mups, 0)
-                except Exception as error: print(f"TDS co-op mups failed: {error!r}")
-            if xp:
-                try: await _give_xp(member, xp)
-                except Exception as error: print(f"TDS co-op XP failed: {error!r}")
-            new_tower = None
-            if e.perfect():
-                set_flag(gid, uid, "christmas_clear")
-                if "goldgift" not in owned_towers(gid, uid):
-                    _db.conn.execute("INSERT OR IGNORE INTO tds_towers (guild_id, user_id, tower) VALUES (?, ?, ?)",
-                                     (gid, uid, "goldgift"))
-                    _db.conn.commit()
-                    new_tower = "goldgift"
-            payouts.append((member, pancakes, xp, mups, repeat, new_tower))
-
-        if e.mode == "endless" and e.cleared > 0 and MAPS[e.map_key].get("tier") == LEADERBOARD_TIER:
-            try: record_coop_endless(gid, self.coop_type, [m.id for m in self.members], e.cleared)
-            except Exception as error: print(f"TDS co-op leaderboard failed: {error!r}")
-
-        title = "TRIUMPH" if e.result == "win" else "LOSS"
-        waves = "All Cleared" if e.result == "win" else (
-            f"{e.cleared}/{MODES[e.mode]['waves']}" if MODES[e.mode]["waves"] else str(e.cleared))
-        lines = [f"**Co-op: {'Duo' if self.coop_type == 2 else 'Trio'}**",
-                 f"Mode: **{MODES[e.mode]['name']}**", f"Map: **{MAPS[e.map_key]['name']}**",
-                 f"Waves: **{waves}**", f"Team reward bonus: **x{self.coop_reward_mult:g}**", "", "**Player rewards**"]
-        for member, pancakes, xp, mups, repeat, new_tower in payouts:
-            lines.append(f"{member.mention}: {pancake(self.guild)} **+{pancakes}** · ✨ XP **+{xp}**")
-            if e.mode == "christmas":
-                lines.append(f"  🎁 Gifts saved: **{len(e.gifts)}/{GIFT_COUNT}** · 🪙 Mups **+{mups}**")
-                if repeat: lines.append("  *Repeated clear: rewards x0.5*")
-                if new_tower: lines.append(f"  🎉 New tower: {tower_icon(self.guild, new_tower)} **{TOWERS[new_tower]['name']}**")
-        result = discord.Embed(title=f"{coin(self.guild)} {title} {coin(self.guild)}",
-                               description="\n".join(lines), colour=COLOUR)
-        team_mentions = " ".join(m.mention for m in self.members)
-        try:
-            if self.pause_message:
-                try: await self.pause_message.delete()
-                except discord.HTTPException: pass
-            if self.message:
-                await self.message.edit(embed=match_embed(self.guild, self), view=None)
-            await self.channel.send(content=team_mentions, embed=result,
-                                    view=LeaveView(self.member.id, allowed_ids={m.id for m in self.members}),
-                                    allowed_mentions=discord.AllowedMentions.none())
-        except discord.HTTPException:
-            pass
-
-        log = self.guild.get_channel(LOG_CHANNEL_ID)
-        if log:
-            team_names = ", ".join(m.display_name for m in self.members)
-            loadouts = "\n".join(f"{m.display_name}: " + " ".join(tower_icon(self.guild, k)
-                                for k in e.loadout_for(m.id)) for m in self.members)
-            footer = f"{result.description}\n\n**Team:** {team_names}\n**Loadouts:**\n{loadouts}"
-            pages = [(snap.wave, f"{draw_board(self.guild, snap)}\n{base_text(snap)}  |  **WAVE {snap.wave}**\n\n"
-                                 f"**Co-op match:** {team_names}\n{footer}") for snap in e.history]
-            if pages:
-                last = len(pages) - 1
-                try:
-                    message = await log.send(embed=history_embed(f"{coin(self.guild)} {title} {coin(self.guild)}",
-                                                                  pages[last][1], last, len(pages)),
-                                             view=HistoryView(last, len(pages)),
-                                             allowed_mentions=discord.AllowedMentions.none())
-                    _db.conn.executemany("INSERT OR REPLACE INTO tds_history (message_id, page, wave, text) VALUES (?, ?, ?, ?)",
-                                         [(message.id, n, wave, text) for n, (wave, text) in enumerate(pages)])
-                    _db.conn.commit()
-                except Exception as error:
-                    print(f"TDS co-op log failed: {error!r}")
-
-
 async def close_channel(channel, delay=0):
     if delay:
         await asyncio.sleep(delay)
@@ -1843,13 +1631,7 @@ class OwnedView(discord.ui.View):
 
 
 class MatchView(OwnedView):
-    """One view for the whole match; co-op actions are checked against the participant list."""
-
-    async def interaction_check(self, interaction):
-        if interaction.user.id not in self.game.member_by_id:
-            await interaction.response.send_message("You are not a player in this match!", ephemeral=True)
-            return False
-        return True
+    """One view for the whole match: only the disabled flags change, the buttons stay the same."""
 
     def __init__(self, game: Game):
         super().__init__(game.member.id, timeout=None)
@@ -1857,26 +1639,23 @@ class MatchView(OwnedView):
         self.sent_sig = None
         gid, uid = game.key
         button(self, "Place tower", self.place, discord.ButtonStyle.success)
-        self.remove_btn = button(self, "Remove tower", self.remove) if any(
-            has_remove_tool(gid, m.id) for m in game.members) else None
+        self.remove_btn = button(self, "Remove tower", self.remove) if has_remove_tool(gid, uid) else None
         self.start_btn = button(self, "Start wave", self.start, discord.ButtonStyle.primary)
         self.pause_btn = button(self, "Pause", self.pause)
         button(self, "End match", self.end, discord.ButtonStyle.danger)
         self.bait_btn = (button(self, "Golden Bait", self.bait, discord.ButtonStyle.secondary,
-                                emoji=slime_icon(game.guild, "golden")) if any(
-                                    has_bait(gid, m.id) for m in game.members) else None)
+                                emoji=slime_icon(game.guild, "golden")) if has_bait(gid, uid) else None)
         self.auto_btn = button(self, "Auto-start: OFF", self.auto)
         self.apply()
 
     def states(self):
         g, e = self.game, self.game.engine
         return {
-            "remove": not any(not TOWERS[t.key].get("hidden") and
-                              (not g.is_coop or has_remove_tool(g.guild.id, t.owner_id)) for t in e.towers.values()),
+            "remove": not any(not TOWERS[t.key].get("hidden") for t in e.towers.values()),
             "start": e.in_wave or g.paused or e.result is not None,
             "pause": g.paused,
             "auto": g.auto,
-            "bait": (not e.in_wave or g.paused or (not g.is_coop and e.bait_used)),
+            "bait": e.bait_used or not e.in_wave or g.paused,
         }
 
     def signature(self):
@@ -1895,18 +1674,14 @@ class MatchView(OwnedView):
         if self.game.over:
             await i.response.send_message("The match is over.", ephemeral=True); return
         self.game.last_action = time.time()
-        view = PickTowerView(self.game, owner_id=i.user.id)
+        view = PickTowerView(self.game)
         await i.response.send_message(view.text(), view=view, ephemeral=True)
 
     async def remove(self, i):
-        if self.game.over or not has_remove_tool(self.game.guild.id, i.user.id):
-            await i.response.send_message("You don't have the Remove Tool or the match is over.", ephemeral=True); return
-        if not any(not TOWERS[t.key].get("hidden") and
-                   (not self.game.is_coop or t.owner_id == i.user.id)
-                   for t in self.game.engine.towers.values()):
-            await i.response.send_message("You have no towers to remove.", ephemeral=True); return
+        if self.game.over or not any(not TOWERS[t.key].get("hidden") for t in self.game.engine.towers.values()):
+            await i.response.send_message("There is nothing to remove.", ephemeral=True); return
         self.game.last_action = time.time()
-        view = RemoveView(self.game, i.user.id)
+        view = RemoveView(self.game)
         await i.response.send_message(view.text(), view=view, ephemeral=True)
 
     async def start(self, i):
@@ -1925,15 +1700,13 @@ class MatchView(OwnedView):
         self.game.request_render()
 
     async def bait(self, i):
-        if self.game.over or self.game.paused or not has_bait(self.game.guild.id, i.user.id) or not self.game.engine.summon_golden(i.user.id):
-            await i.response.send_message("Use your Golden Bait during a wave (once per match)!", ephemeral=True); return
+        if self.game.over or self.game.paused or not self.game.engine.summon_golden():
+            await i.response.send_message("Use the Golden Bait during a wave (once per match)!", ephemeral=True); return
         await i.response.defer()
         self.game.last_action = time.time()
         self.game.request_render()
 
     async def pause(self, i):
-        if i.user.id != self.game.member.id:
-            await i.response.send_message("Only the match creator can pause the game.", ephemeral=True); return
         await i.response.defer()
         if self.game.over or self.game.paused:
             return
@@ -1942,8 +1715,6 @@ class MatchView(OwnedView):
             "⏸️ **You paused your game!**\n*Click below to resume*", view=ResumeView(self.game))
 
     async def end(self, i):
-        if i.user.id != self.game.member.id:
-            await i.response.send_message("Only the match creator can end the game.", ephemeral=True); return
         if self.game.over:
             await i.response.send_message("The match is over.", ephemeral=True); return
         self.game.paused = True
@@ -1987,14 +1758,12 @@ class QuitView(OwnedView):
 
 
 class RemoveView(OwnedView):
-    """Pick one of the current player's placed towers to remove."""
+    """Pick one of the placed towers to remove (a menu holds 25, so there can be two)."""
 
-    def __init__(self, game, owner_id=None):
-        super().__init__(owner_id or game.member.id, timeout=180)
+    def __init__(self, game):
+        super().__init__(game.member.id, timeout=180)
         self.game = game
-        placed = sorted(((spot, t) for spot, t in game.engine.towers.items()
-                         if not TOWERS[t.key].get("hidden") and
-                         (not game.is_coop or t.owner_id == self.owner_id)),
+        placed = sorted(((spot, t) for spot, t in game.engine.towers.items() if not TOWERS[t.key].get("hidden")),
                         key=lambda item: (item[0][1], item[0][0]))
         for n in range(0, len(placed), 25):
             menu = discord.ui.Select(placeholder="Pick a tower to remove" + (" (more)" if n else ""), options=[
@@ -2006,20 +1775,17 @@ class RemoveView(OwnedView):
 
     def text(self, note=""):
         g = self.game.guild
-        cash = self.game.engine.wallet(self.owner_id) if self.game.is_coop else self.game.engine.burgers
-        return (f"{note}\n" if note else "") + f"{burger(g)} **{cash}**\n**Which tower do you want to remove?**"
+        return (f"{note}\n" if note else "") + f"{burger(g)} **{self.game.engine.burgers}**\n**Which tower do you want to remove?**"
 
     def pick(self, menu):
         async def callback(i):
             col, row = map(int, menu.values[0].split(":"))
-            refund = None if self.game.over else self.game.engine.remove(col, row, self.owner_id)
+            refund = None if self.game.over else self.game.engine.remove(col, row)
             note = "⚠️ That tower is already gone." if refund is None else f"✅ Removed **{col + 1}{row_label(self.game.engine.grass, row)}**, +{refund} burgers."
-            if self.game.over or not any(not TOWERS[t.key].get("hidden") and
-                                          (not self.game.is_coop or t.owner_id == self.owner_id)
-                                          for t in self.game.engine.towers.values()):
+            if self.game.over or not any(not TOWERS[t.key].get("hidden") for t in self.game.engine.towers.values()):
                 await i.response.edit_message(content=note, view=None)
             else:
-                view = RemoveView(self.game, self.owner_id)
+                view = RemoveView(self.game)
                 await i.response.edit_message(content=view.text(note), view=view)
             self.game.last_action = time.time()
             self.game.request_render()
@@ -2029,12 +1795,12 @@ class RemoveView(OwnedView):
 class PickTowerView(OwnedView):
     """Step 1: tower. Step 2: column. Step 3: row (only free spots are clickable)."""
 
-    def __init__(self, game, tower=None, col=None, owner_id=None):
-        super().__init__(owner_id or game.member.id, timeout=180)
+    def __init__(self, game, tower=None, col=None):
+        super().__init__(game.member.id, timeout=180)
         self.game, self.tower, self.col = game, tower, col
         g, e = game.guild, game.engine
         if tower is None:
-            for key in e.loadout_for(self.owner_id):
+            for key in e.loadout:
                 button(self, f"{TOWERS[key]['name']} - {TOWERS[key]['cost']}", self.go(tower=key),
                        discord.ButtonStyle.primary, emoji=tower_icon(g, key))
         elif col is None:
@@ -2052,10 +1818,7 @@ class PickTowerView(OwnedView):
     def text(self, note=""):
         g, e = self.game.guild, self.game.engine
         head = f"{note}\n" if note else ""
-        cash = e.wallet(self.owner_id) if self.game.is_coop else e.burgers
-        limit = e.limit_for(self.owner_id) if self.game.is_coop else e.tower_limit
-        used = e.used_slots(self.owner_id if self.game.is_coop else None)
-        head += f"{burger(g)} **{cash}**  |  🔒 {used}/{limit}\n"
+        head += f"{burger(g)} **{e.burgers}**  |  🔒 {e.used_slots()}/{e.tower_limit}\n"
         if self.tower is None:
             return head + "**Pick a tower to place!**"
         name = f"{tower_icon(g, self.tower)} {TOWERS[self.tower]['name']}"
@@ -2065,7 +1828,7 @@ class PickTowerView(OwnedView):
 
     def go(self, tower=None, col=None):
         async def callback(i):
-            view = PickTowerView(self.game, tower, col, self.owner_id)
+            view = PickTowerView(self.game, tower, col)
             await i.response.edit_message(content=view.text(), view=view)
         return callback
 
@@ -2073,29 +1836,22 @@ class PickTowerView(OwnedView):
         async def callback(i):
             if self.game.over:
                 await i.response.edit_message(content="The match is over.", view=None); return
-            error = self.game.engine.place(self.tower, self.col, row, self.owner_id)
+            error = self.game.engine.place(self.tower, self.col, row)
             if error:
-                view = PickTowerView(self.game, self.tower, self.col, self.owner_id)
+                view = PickTowerView(self.game, self.tower, self.col)
                 await i.response.edit_message(content=view.text(f"⚠️ {error}"), view=view); return
             self.game.last_action = time.time()
             # stay on the same tower, so building several in a row is quick
-            view = PickTowerView(self.game, self.tower, owner_id=self.owner_id)
+            view = PickTowerView(self.game, self.tower)
             await i.response.edit_message(content=view.text(f"✅ Placed at **{self.col + 1}{ROW_LETTERS[row]}**!"), view=view)
             self.game.request_render()
         return callback
 
 
 class LeaveView(OwnedView):
-    def __init__(self, owner_id, allowed_ids=None):
+    def __init__(self, owner_id):
         super().__init__(owner_id, timeout=None)
-        self.allowed_ids = set(allowed_ids or {owner_id})
         button(self, "Leave", self.leave, discord.ButtonStyle.danger)
-
-    async def interaction_check(self, interaction):
-        if interaction.user.id not in self.allowed_ids:
-            await interaction.response.send_message("You are not a player in this match!", ephemeral=True)
-            return False
-        return True
 
     async def leave(self, i):
         await i.response.send_message("Bye bye! Closing the channel...", ephemeral=True)
@@ -2113,54 +1869,47 @@ class StartView(OwnedView):
         self.mode = "easy"
         self.towers = ["cannon"]
         self.speed = DEFAULT_SPEED
-        self.party_size = 1
         self.build()
 
     def build(self):
         self.clear_items()
-        party = discord.ui.Select(placeholder="Pick Solo, Duo or Trio", row=0, options=[
-            discord.SelectOption(label=name, value=str(size), default=size == self.party_size,
-                                 description=desc)
-            for size, name, desc in ((1, "Solo", "Play by yourself"), (2, "Duo", "Play with one teammate"),
-                                     (3, "Trio", "Play with two teammates"))])
-
         def mode_note(m):
             if m.get("event"):
                 return "Event · save the gifts"
             return f"{m['waves']} waves" if m["waves"] else "Waves never stop"
-        mode = discord.ui.Select(placeholder="Pick a mode", row=1, options=[
+        mode = discord.ui.Select(placeholder="Pick a mode", row=0, options=[
             discord.SelectOption(label=m["name"], value=k, default=k == self.mode, description=mode_note(m))
             for k, m in MODES.items() if CHRISTMAS_ENABLED or not m.get("event")])
-        towers = discord.ui.Select(placeholder="Pick your towers", row=2, min_values=1,
+        towers = discord.ui.Select(placeholder="Pick your towers", row=1, min_values=1,
                                    max_values=min(self.bag, len(self.owned)), options=[
             discord.SelectOption(label=TOWERS[k]["name"], value=k, default=k in self.towers,
                                  description=f"Place cost: {TOWERS[k]['cost']} burgers")
             for k in self.owned])
-        speed = discord.ui.Select(placeholder="Pick a game speed", row=3, options=[
-            discord.SelectOption(label=f"Speed x{n}", value=str(n), default=n == self.speed) for n in SPEEDS])
 
-        async def party_cb(i):
-            self.party_size = int(party.values[0]); self.build()
-            await i.response.edit_message(content=self.text(), view=self)
         async def mode_cb(i):
-            self.mode = mode.values[0]; self.build()
+            self.mode = mode.values[0]
+            self.build()
             await i.response.edit_message(content=self.text(), view=self)
+
         async def towers_cb(i):
             self.towers = list(towers.values); self.build()
             await i.response.edit_message(content=self.text(), view=self)
+
+        speed = discord.ui.Select(placeholder="Pick a game speed", row=2, options=[
+            discord.SelectOption(label=f"Speed x{n}", value=str(n), default=n == self.speed) for n in SPEEDS])
+
         async def speed_cb(i):
             self.speed = int(speed.values[0]); self.build()
             await i.response.edit_message(content=self.text(), view=self)
 
-        party.callback, mode.callback, towers.callback, speed.callback = party_cb, mode_cb, towers_cb, speed_cb
-        self.add_item(party); self.add_item(mode); self.add_item(towers); self.add_item(speed)
-        button(self, "Create A match", self.confirm, discord.ButtonStyle.success, row=4)
+        mode.callback, towers.callback, speed.callback = mode_cb, towers_cb, speed_cb
+        self.add_item(mode); self.add_item(towers); self.add_item(speed)
+        button(self, "Create A match", self.confirm, discord.ButtonStyle.success, row=3)
 
     def text(self):
         names = ", ".join(TOWERS[k]["name"] for k in self.towers)
         where = "Snow Map (event)" if self.mode == "christmas" else "you vote for it after you confirm"
-        party = {1: "Solo", 2: "Duo", 3: "Trio"}[self.party_size]
-        return (f"**New match**\nType: **{party}**\nMode: **{MODES[self.mode]['name']}**\n"
+        return (f"**New match**\nMode: **{MODES[self.mode]['name']}**\n"
                 f"Map: **{where}**\nSpeed: **x{self.speed}**\n"
                 f"Tower bag ({len(self.towers)}/{self.bag}): **{names}**"
                 + ("".join(f"\nReward: **{t['name']}**, {milestone_text(k)}" for k, t in TOWERS.items()
@@ -2168,295 +1917,20 @@ class StartView(OwnedView):
 
     async def confirm(self, i):
         key = (i.guild.id, i.user.id)
-        if player_is_busy(*key):
-            await i.response.send_message("You already have a lobby or running match!", ephemeral=True); return
+        if key in GAMES or key in STARTING:
+            await i.response.send_message("You already have a running match!", ephemeral=True); return
+        STARTING.add(key)                                    # stays set until the match exists (or the vote ends)
         self.stop()
-        if self.party_size > 1:
-            await create_coop_lobby(i, self)
-            return
-        STARTING.add(key)
         try:
-            if self.mode == "christmas":
+            if self.mode == "christmas":                     # the event has its own map: nothing to vote for
                 await begin_match(i, i.user, self.mode, self.towers, self.speed, "snow", i)
+                STARTING.discard(key)
                 return
             vote = MapVoteView(i, self.mode, self.towers, self.speed)
             await i.response.edit_message(content=vote.text(), embeds=vote.embeds(), view=vote)
         except Exception:
             STARTING.discard(key)
             raise
-
-
-def player_is_busy(gid, uid):
-    key = (gid, uid)
-    return key in GAMES or key in STARTING or key in LOBBY_BY_PLAYER
-
-
-def coop_profile(gid, member, mode, loadout, wallet_bonus):
-    ups = player(gid, member.id)
-    start = MODES[mode].get("start_burgers", START_BURGERS)
-    return {"loadout": list(loadout), "owned": owned_towers(gid, member.id),
-            "burgers": round(start * wallet_bonus),
-            "per_wave": round(upgrade_value("wave", ups["wave"]) * wallet_bonus),
-            "tower_limit": upgrade_value("limit", ups["limit"]),
-            "has_remove": has_remove_tool(gid, member.id), "has_bait": has_bait(gid, member.id),
-            "bait_used": False}
-
-
-class Lobby:
-    def __init__(self, guild, creator, mode, speed, party_size, loadout, channel):
-        self.guild, self.creator, self.mode, self.speed = guild, creator, mode, speed
-        self.party_size, self.channel = party_size, channel
-        self.members = {creator.id: {"member": creator, "loadout": list(loadout)}}
-        self.message = None
-        self.closed = False
-        self.starting = False
-        self.view = LobbyView(self)
-
-    def text(self):
-        name = "Duo" if self.party_size == 2 else "Trio"
-        lines = [f"{self.creator.mention}'s Match!", f"Mode: {MODES[self.mode]['name']}",
-                 f"Speed: x{self.speed}", "", "Loadouts:"]
-        for entry in self.members.values():
-            member = entry["member"]
-            icons = " ".join(tower_icon(self.guild, key) for key in entry["loadout"])
-            lines.append(f"{member.mention}: {icons}")
-        lines.append("")
-        lines.append(f"{name} · {len(self.members)}/{self.party_size} players")
-        return "\n".join(lines)
-
-    def release(self):
-        self.closed = True
-        self.view.stop()
-        for uid in list(self.members):
-            LOBBY_BY_PLAYER.pop((self.guild.id, uid), None)
-        LOBBIES.pop((self.guild.id, self.creator.id), None)
-
-
-class LobbyView(discord.ui.View):
-    def __init__(self, lobby):
-        super().__init__(timeout=300)
-        self.lobby = lobby
-        button(self, "Join a party", self.join, discord.ButtonStyle.success, row=0)
-        button(self, "Start", self.start, discord.ButtonStyle.primary, row=0)
-        button(self, "Cancel", self.cancel, discord.ButtonStyle.danger, row=0)
-        button(self, "Leave", self.leave, discord.ButtonStyle.secondary, row=1)
-
-    async def join(self, i):
-        l = self.lobby
-        if l.closed or l.starting:
-            await i.response.send_message("This lobby is closed or already starting.", ephemeral=True); return
-        if i.user.id == l.creator.id:
-            await i.response.send_message("You are the match creator. You are already in the party!", ephemeral=True); return
-        if i.user.id in l.members:
-            await i.response.send_message("You are already in this party!", ephemeral=True); return
-        if len(l.members) >= l.party_size:
-            await i.response.send_message("This party is full.", ephemeral=True); return
-        if player_is_busy(i.guild.id, i.user.id):
-            await i.response.send_message("You already have a lobby or running match!", ephemeral=True); return
-        view = CoopLoadoutView(l, i.user)
-        await i.response.send_message(view.text(), view=view, ephemeral=True)
-
-    async def start(self, i):
-        l = self.lobby
-        if i.user.id != l.creator.id:
-            await i.response.send_message("Only the match creator can start this party.", ephemeral=True); return
-        if l.closed:
-            await i.response.send_message("This lobby is closed.", ephemeral=True); return
-        if l.starting:
-            await i.response.send_message("This party is already starting.", ephemeral=True); return
-        l.starting = True
-        l.view.stop()
-        for uid in l.members:
-            STARTING.add((l.guild.id, uid))
-        if l.mode == "christmas":
-            await i.response.defer()
-            await begin_coop_match(l, "snow")
-            return
-        vote = CoopMapVoteView(l)
-        l.vote = vote
-        await i.response.edit_message(content=vote.text(), embeds=vote.embeds(), view=vote)
-
-    async def cancel(self, i):
-        l = self.lobby
-        if i.user.id != l.creator.id:
-            await i.response.send_message("Only the match creator can cancel this lobby.", ephemeral=True); return
-        if l.closed or l.starting:
-            await i.response.send_message("This lobby is already closed or starting.", ephemeral=True); return
-        l.release()
-        await i.response.edit_message(content="This match lobby was cancelled.", view=None)
-
-    async def leave(self, i):
-        l = self.lobby
-        if l.starting:
-            await i.response.send_message("The match is starting; you can no longer leave this lobby.", ephemeral=True); return
-        if l.closed or i.user.id not in l.members:
-            await i.response.send_message("You are not in this active lobby.", ephemeral=True); return
-        if i.user.id == l.creator.id:
-            await i.response.send_message("The creator must use Cancel to close the lobby.", ephemeral=True); return
-        l.members.pop(i.user.id, None)
-        LOBBY_BY_PLAYER.pop((l.guild.id, i.user.id), None)
-        await i.response.edit_message(content="You left the party.", view=None)
-        try: await l.message.edit(content=l.text(), view=l.view)
-        except discord.HTTPException: pass
-
-    async def on_timeout(self):
-        l = self.lobby
-        if not l.closed:
-            l.release()
-            if l.message:
-                try: await l.message.edit(content="This match lobby expired after 5 minutes.", view=None)
-                except discord.HTTPException: pass
-
-
-class CoopLoadoutView(OwnedView):
-    def __init__(self, lobby, member):
-        super().__init__(member.id, timeout=180)
-        self.lobby, self.member = lobby, member
-        self.owned = owned_towers(lobby.guild.id, member.id)
-        self.bag = upgrade_value("bag", player(lobby.guild.id, member.id)["bag"])
-        self.selected = ["cannon"]
-        self.menu = discord.ui.Select(placeholder="Pick your towers", min_values=1,
-                                      max_values=min(self.bag, len(self.owned)), options=[
-            discord.SelectOption(label=TOWERS[k]["name"], value=k, default=k in self.selected,
-                                 description=f"Place cost: {TOWERS[k]['cost']} burgers") for k in self.owned])
-        self.menu.callback = self.pick
-        self.add_item(self.menu)
-        button(self, "Join Party", self.join_party, discord.ButtonStyle.success, row=1)
-
-    def text(self):
-        names = ", ".join(TOWERS[k]["name"] for k in self.selected)
-        return f"**Pick a loadout!**\nTower bag ({len(self.selected)}/{self.bag}): **{names}**"
-
-    async def pick(self, i):
-        self.selected = list(self.menu.values)
-        await i.response.edit_message(content=self.text(), view=self)
-
-    async def join_party(self, i):
-        l = self.lobby
-        if l.closed or l.starting or player_is_busy(l.guild.id, self.member.id):
-            await i.response.edit_message(content="This lobby is closed or you are already busy.", view=None); return
-        if len(l.members) >= l.party_size:
-            await i.response.edit_message(content="This party is full.", view=None); return
-        if self.member.id in l.members:
-            await i.response.edit_message(content="You are already in this party.", view=None); return
-        l.members[self.member.id] = {"member": self.member, "loadout": list(self.selected)}
-        LOBBY_BY_PLAYER[(l.guild.id, self.member.id)] = l
-        self.stop()
-        await i.response.edit_message(content="You joined the party!", view=None)
-        try: await l.message.edit(content=l.text(), view=l.view)
-        except discord.HTTPException: pass
-
-
-class CoopMapVoteView(discord.ui.View):
-    def __init__(self, lobby):
-        super().__init__(timeout=VOTE_TIME)
-        self.lobby = lobby
-        self.skips = MAX_SKIPS
-        self.pool = [k for k, m in MAPS.items() if not m.get("event")]
-        self.options = random.sample(self.pool, 3)
-        self.deadline = int(time.time()) + VOTE_TIME
-        self.build()
-
-    async def interaction_check(self, i):
-        if i.user.id != self.lobby.creator.id:
-            await i.response.send_message("Only the match creator can pick the map.", ephemeral=True)
-            return False
-        return True
-
-    def text(self):
-        return (f"**Vote for the map!** If you don't pick, a random one of these is chosen <t:{self.deadline}:R>.\n"
-                f"Mode: **{MODES[self.lobby.mode]['name']}** · Speed: **x{self.lobby.speed}**")
-
-    def embeds(self):
-        result = []
-        for key in self.options:
-            m = MAPS[key]
-            embed = discord.Embed(title=f"{m['name']} · {m['tier'].title()}",
-                                  description=map_preview(self.lobby.guild, key), colour=COLOUR)
-            embed.set_footer(text=f"{m['grass']} build rows · reward x{m['reward']:g}")
-            result.append(embed)
-        return result
-
-    def build(self):
-        self.clear_items()
-        for key in self.options:
-            async def pick(i, map_key=key):
-                self.stop()
-                await i.response.edit_message(content="Creating your co-op match...", embeds=[], view=None)
-                await begin_coop_match(self.lobby, map_key)
-            button(self, f"Play {MAPS[key]['name']}", pick, discord.ButtonStyle.primary, row=0)
-        button(self, f"Skip ({self.skips} left)", self.skip, discord.ButtonStyle.secondary,
-               row=1, disabled=self.skips <= 0)
-
-    async def skip(self, i):
-        if self.skips <= 0:
-            await i.response.send_message("No skips left!", ephemeral=True); return
-        self.skips -= 1
-        self.options = random.sample([k for k in self.pool if k not in self.options], 3)
-        self.deadline = int(time.time()) + VOTE_TIME
-        self.build()
-        await i.response.edit_message(content=self.text(), embeds=self.embeds(), view=self)
-
-    async def on_timeout(self):
-        if not self.lobby.closed:
-            try: await self.lobby.message.edit(content="Map vote timed out. Creating your match...", embeds=[], view=None)
-            except discord.HTTPException: pass
-            await begin_coop_match(self.lobby, random.choice(self.options))
-
-
-async def create_coop_lobby(interaction, start_view):
-    guild = interaction.guild
-    channel = guild.get_channel(LOG_CHANNEL_ID)
-    if channel is None:
-        await interaction.response.send_message("The match lobby channel is unavailable. Please tell an admin.", ephemeral=True)
-        return
-    lobby = Lobby(guild, interaction.user, start_view.mode, start_view.speed, start_view.party_size,
-                  start_view.towers, channel)
-    key = (guild.id, interaction.user.id)
-    if player_is_busy(*key):
-        await interaction.response.send_message("You already have a lobby or running match!", ephemeral=True)
-        return
-    STARTING.add(key)  # reserve the creator while the lobby message is being created
-    try:
-        lobby.message = await channel.send(content=lobby.text(), view=lobby.view,
-                                           allowed_mentions=discord.AllowedMentions(users=True))
-    except discord.HTTPException as error:
-        STARTING.discard(key)
-        print(f"TDS lobby creation failed: {error!r}")
-        await interaction.response.send_message("I couldn't create the party lobby. Please tell an admin.", ephemeral=True)
-        return
-    LOBBIES[key] = lobby
-    LOBBY_BY_PLAYER[key] = lobby
-    STARTING.discard(key)
-    await interaction.response.edit_message(content=f"Your party lobby is ready in {channel.mention}.", view=None)
-
-
-async def begin_coop_match(lobby, map_key):
-    if lobby.closed:
-        return None
-    members = [entry["member"] for entry in lobby.members.values()]
-    bonus = 1.2 if lobby.party_size == 2 else 1.35
-    profiles = {entry["member"].id: coop_profile(lobby.guild.id, entry["member"], lobby.mode,
-                                                 entry["loadout"], bonus)
-                for entry in lobby.members.values()}
-    try:
-        game = await start_game(lobby.creator, lobby.mode, lobby.members[lobby.creator.id]["loadout"],
-                                lobby.speed, map_key, members=members, coop_type=lobby.party_size,
-                                coop_profiles=profiles)
-    except Exception as error:
-        print(f"TDS co-op match creation failed: {error!r}")
-        for m in members: STARTING.discard((lobby.guild.id, m.id))
-        lobby.release()
-        if lobby.message:
-            try: await lobby.message.edit(content="I couldn't create the match channel. Please tell an admin.", view=None, embeds=[])
-            except discord.HTTPException: pass
-        return None
-    lobby.release()
-    for m in members: STARTING.discard((lobby.guild.id, m.id))
-    if lobby.message:
-        try: await lobby.message.edit(content=f"Your co-op match is ready: {game.channel.mention}", view=None, embeds=[])
-        except discord.HTTPException: pass
-    return game
 
 
 async def begin_match(source, member, mode, towers, speed, map_key, interaction=None):
@@ -2535,64 +2009,32 @@ class MapVoteView(OwnedView):
             STARTING.discard((self.member.guild.id, self.member.id))
 
 
-async def start_game(member, mode, loadout, speed=DEFAULT_SPEED, map_key=DEFAULT_MAP, state=None,
-                     members=None, coop_type=1, coop_profiles=None) -> Game:
+async def start_game(member, mode, loadout, speed=DEFAULT_SPEED, map_key=DEFAULT_MAP, state=None) -> Game:
     guild = member.guild
-    members = list(members or [member])
     category = guild.get_channel(MATCH_CATEGORY_ID)
     if category is None:
         raise RuntimeError("match category not found")
-    overwrites = {guild.default_role: discord.PermissionOverwrite(view_channel=False)}
-    for player_member in members:
-        overwrites[player_member] = discord.PermissionOverwrite(
-            view_channel=True, read_message_history=True, send_messages=False, send_messages_in_threads=True)
-    overwrites[guild.me] = discord.PermissionOverwrite(
-        view_channel=True, send_messages=True, read_message_history=True, embed_links=True,
-        manage_channels=True, manage_threads=True, create_private_threads=True,
-        send_messages_in_threads=True)
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        member: discord.PermissionOverwrite(view_channel=True, read_message_history=True, send_messages=False),
+        guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
+                                              embed_links=True, manage_channels=True),
+    }
     channel = await guild.create_text_channel(f"nsd-{member.name}"[:90], category=category, overwrites=overwrites)
     _db.conn.execute("INSERT OR IGNORE INTO tds_channels (channel_id) VALUES (?)", (channel.id,))
     _db.conn.commit()
     ups = player(guild.id, member.id)
-    engine = Engine(mode, loadout, ups, map_key, owned_towers(guild.id, member.id), speed,
-                    coop_profiles=coop_profiles, coop_type=coop_type)
+    engine = Engine(mode, loadout, ups, map_key, owned_towers(guild.id, member.id), speed)
     if state:
         apply_state(engine, state)
-    game = Game(member, channel, engine, speed, members=members, coop_type=coop_type)
+    game = Game(member, channel, engine, speed)
     try:
-        mentions = " ".join(m.mention for m in members)
-        game.message = await channel.send(content=mentions, embed=match_embed(guild, game), view=game.view,
-                                          allowed_mentions=discord.AllowedMentions.none())
+        game.message = await channel.send(content=member.mention, embed=match_embed(guild, game), view=game.view)
         game.view.sent_sig = game.view.signature()
     except discord.HTTPException:
         await close_channel(channel)
         raise
-
-    if game.is_coop:
-        try:
-            # Keep the thread private to the party. Fall back only if an older discord.py
-            # build does not accept the optional `invitable` keyword.
-            thread_args = {"name": "Match chat", "type": discord.ChannelType.private_thread,
-                           "auto_archive_duration": 1440, "reason": "NSD co-op team chat"}
-            try:
-                thread = await channel.create_thread(**thread_args, invitable=False)
-            except TypeError:
-                thread = await channel.create_thread(**thread_args)
-            game.thread = thread
-            for player_member in members:
-                try:
-                    await thread.add_user(player_member)
-                except discord.HTTPException as error:
-                    print(f"TDS could not add {player_member.id} to Match chat: {error!r}")
-        except Exception as error:
-            # Missing thread permissions must not prevent the actual game from starting.
-            print(f"TDS Match chat thread could not be created: {error!r}")
-            try:
-                await channel.send("⚠️ I couldn't create the Match chat thread. Please ask an admin to check my Create Private Threads and Manage Threads permissions.")
-            except discord.HTTPException:
-                pass
-    for player_member in members:
-        GAMES[(guild.id, player_member.id)] = game
+    GAMES[game.key] = game
     game.task = asyncio.create_task(game.run())
     game.render_task = asyncio.create_task(game.render_loop())
     return game
@@ -2600,37 +2042,18 @@ async def start_game(member, mode, loadout, speed=DEFAULT_SPEED, map_key=DEFAULT
 
 # ---------------- recovery (checkpoints) ----------------
 def checkpoint_state(game) -> dict:
-    """Everything needed to continue from the next wave, including each co-op player's economy."""
+    """Everything needed to play on from the start of the next wave. Slimes and cooldowns are not kept."""
     e = game.engine
-    state = {"mode": e.mode, "map": e.map_key, "speed": game.speed, "loadout": list(e.loadout), "cleared": e.cleared,
-             "base_hp": e.base_hp, "burgers": e.burgers, "bait_used": e.bait_used, "paid": e.paid,
-             "towers": [[c, r, t.key, t.hp, getattr(t, "owner_id", None), t.wait,
-                         t.gift_wait, t.star_wait] for (c, r), t in e.towers.items()],
-             "gifts": [list(x) for x in e.gifts], "dirt": [list(x) for x in e.dirt_cells],
-             "gold_kills": e.gold_kills}
-    if game.is_coop:
-        state["coop"] = True
-        state["coop_type"] = game.coop_type
-        state["members"] = [m.id for m in game.members]
-        state["profiles"] = {str(uid): dict(profile) for uid, profile in e.coop_players.items()}
-        state["bait_used_by"] = sorted(e.bait_used_by)
-    return state
+    return {"mode": e.mode, "map": e.map_key, "speed": game.speed, "loadout": list(e.loadout), "cleared": e.cleared,
+            "base_hp": e.base_hp, "burgers": e.burgers, "bait_used": e.bait_used, "paid": e.paid,
+            "towers": [[c, r, t.key, t.hp] for (c, r), t in e.towers.items()],
+            "gifts": [list(x) for x in e.gifts], "dirt": [list(x) for x in e.dirt_cells]}
 
 
 def save_checkpoint(game):
     try:
-        state = checkpoint_state(game)
-        now = int(time.time())
-        if game.is_coop:
-            team_key = ",".join(str(uid) for uid in sorted(state["members"]))
-            _db.conn.execute("INSERT OR REPLACE INTO tds_coop_checkpoint (guild_id, team_key, data, at) VALUES (?, ?, ?, ?)",
-                             (game.guild.id, team_key, json.dumps(state), now))
-            for member in game.members:
-                _db.conn.execute("INSERT OR REPLACE INTO tds_checkpoint (guild_id, user_id, data, at) VALUES (?, ?, ?, ?)",
-                                 (game.guild.id, member.id, json.dumps(state), now))
-        else:
-            _db.conn.execute("INSERT OR REPLACE INTO tds_checkpoint (guild_id, user_id, data, at) VALUES (?, ?, ?, ?)",
-                             (*game.key, json.dumps(state), now))
+        _db.conn.execute("INSERT OR REPLACE INTO tds_checkpoint (guild_id, user_id, data, at) VALUES (?, ?, ?, ?)",
+                         (*game.key, json.dumps(checkpoint_state(game)), int(time.time())))
         _db.conn.commit()
     except Exception as error:
         print(f"TDS checkpoint failed: {error!r}")
@@ -2642,19 +2065,13 @@ def load_checkpoint(gid, uid):
 
 
 def mark_paid(gid, uid, cleared):
-    """Mark the shared checkpoint paid through this wave, for every teammate."""
+    """The match was paid up to this wave: a recovery of it only pays what comes after."""
     try:
         state = load_checkpoint(gid, uid)
         if state is not None:
             state["paid"] = max(state.get("paid", 0), cleared)
-            members = state.get("members", [uid]) if state.get("coop") else [uid]
-            for player_id in members:
-                _db.conn.execute("UPDATE tds_checkpoint SET data=? WHERE guild_id=? AND user_id=?",
-                                 (json.dumps(state), gid, int(player_id)))
-            if state.get("coop"):
-                team_key = ",".join(str(x) for x in sorted(int(v) for v in members))
-                _db.conn.execute("UPDATE tds_coop_checkpoint SET data=? WHERE guild_id=? AND team_key=?",
-                                 (json.dumps(state), gid, team_key))
+            _db.conn.execute("UPDATE tds_checkpoint SET data=? WHERE guild_id=? AND user_id=?",
+                             (json.dumps(state), gid, uid))
             _db.conn.commit()
     except Exception as error:
         print(f"TDS mark_paid failed: {error!r}")
@@ -2666,26 +2083,10 @@ def apply_state(e, st):
     e.base_hp = max(1, min(int(st["base_hp"]), e.max_base_hp))
     e.burgers = max(0, int(st["burgers"]))
     e.bait_used = bool(st.get("bait_used"))
-    e.bait_used_by = {int(x) for x in st.get("bait_used_by", [])}
     e.paid = max(0, int(st.get("paid", 0)))
-    if st.get("coop"):
-        e.coop_players = {int(uid): dict(profile) for uid, profile in st.get("profiles", {}).items()}
-        e.is_coop = bool(e.coop_players)
-        e.coop_type = int(st.get("coop_type", e.coop_type))
-        creator_profile = e.coop_players.get(next(iter(e.coop_players), None), {})
-        e.loadout = list(creator_profile.get("loadout", e.loadout))
-        e.owned = list(creator_profile.get("owned", e.owned))
-        e.burgers = int(creator_profile.get("burgers", e.burgers))
-    for item in st.get("towers", []):
-        c, r, key, hp = item[:4]
-        owner_id = item[4] if len(item) > 4 else None
+    for c, r, key, hp in st.get("towers", []):
         if key in TOWERS and e.can_build(c, r):
-            tower = Tower(key, hp, owner_id)
-            if len(item) > 5: tower.wait = max(0.0, float(item[5]))
-            if len(item) > 6: tower.gift_wait = max(0.0, float(item[6]))
-            if len(item) > 7: tower.star_wait = max(0.0, float(item[7]))
-            e.towers[(c, r)] = tower
-    e.gold_kills = max(0, int(st.get("gold_kills", 0)))
+            e.towers[(c, r)] = Tower(key, hp)
     if st.get("gifts") and e.map_key == "snow":
         e.gifts = {tuple(x) for x in st["gifts"]}
     e.dirt_cells = {tuple(x) for x in st.get("dirt", [])}
@@ -2708,48 +2109,25 @@ def parse_loadout(text):
 
 
 async def recover_match(guild, member, state) -> str:
-    """Creates a solo match or restores the entire co-op team from its shared checkpoint."""
-    members = [member]
-    coop_type = 1
-    profiles = None
-    if state.get("coop"):
-        coop_type = int(state.get("coop_type", 2))
-        members = []
-        for player_id in state.get("members", []):
-            found = guild.get_member(int(player_id))
-            if found is None:
-                try: found = await guild.fetch_member(int(player_id))
-                except (discord.HTTPException, AttributeError): found = None
-            if found is None:
-                return f"I couldn't restore the party because member {player_id} is no longer in this server."
-            members.append(found)
-        if member.id not in {m.id for m in members}:
-            return "The selected player is not part of this saved co-op party."
-        profiles = {int(uid): dict(profile) for uid, profile in state.get("profiles", {}).items()}
-    keys = [(guild.id, m.id) for m in members]
-    if any(player_is_busy(guild.id, m.id) for m in members):
-        return "One or more players already have a lobby or running match."
-    STARTING.update(keys)
-    creator = members[0]
-    creator_loadout = (profiles or {}).get(creator.id, {}).get("loadout", state["loadout"])
+    """Creates a match for `member` from a state. Returns a message for the admin."""
+    key = (guild.id, member.id)
+    if key in GAMES or key in STARTING:
+        return f"{member.display_name} already has a running match."
+    STARTING.add(key)
     try:
-        game = await start_game(creator, state["mode"], creator_loadout, state.get("speed", DEFAULT_SPEED),
-                                state["map"], state, members=members, coop_type=coop_type,
-                                coop_profiles=profiles)
+        game = await start_game(member, state["mode"], state["loadout"], state.get("speed", DEFAULT_SPEED),
+                                state["map"], state)
     except (discord.HTTPException, RuntimeError) as error:
         print(f"TDS recovery failed: {error!r}")
         return "I couldn't create the match channel."
     finally:
-        for key in keys: STARTING.discard(key)
+        STARTING.discard(key)
     try:
-        if game.is_coop:
-            await game.channel.send(f"An admin restored your co-op match. The party continues from wave **{game.engine.wave + 1}**.")
-        else:
-            await game.channel.send(f"{member.mention} an admin restored your match. You are at wave **{game.engine.wave + 1}** "
-                                    f"with {game.engine.burgers} burgers. Your towers can't be restored, build them again!"
-                                    if not state.get("towers") else
-                                    f"{member.mention} an admin restored your match. You continue from wave "
-                                    f"**{game.engine.wave + 1}**.")
+        await game.channel.send(f"{member.mention} an admin restored your match. You are at wave **{game.engine.wave + 1}** "
+                                f"with {game.engine.burgers} burgers. Your towers can't be restored, build them again!"
+                                if not state.get("towers") else
+                                f"{member.mention} an admin restored your match. You continue from wave "
+                                f"**{game.engine.wave + 1}**.")
     except discord.HTTPException:
         pass
     return f"Restored {member.mention}'s match: {game.channel.mention}"
@@ -2792,7 +2170,7 @@ def register_commands(client):
             f"Took {take} {pancake(interaction.guild)} from {member.mention}. They have {have - take} now.",
             ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
-    @tree.command(name="tds_recover", description="Restore a Solo match or the player's full Co-op party (admins only)")
+    @tree.command(name="tds_recover", description="Restore a player's last match, one wave before they lost (admins only)")
     @app_commands.default_permissions(administrator=True)
     @app_commands.guild_only()
     @app_commands.describe(member="Whose last match to restore")
@@ -3093,14 +2471,12 @@ def mode_bosses(key) -> dict:
 def guide_pages(guild, tab) -> list[str]:
     parts = []
     if tab == "play":
-        parts.append("1. Press **START A GAME** and choose **Solo**, **Duo** or **Trio**, a mode, your towers and speed\n"
-                     "2. In Duo/Trio, create a party and let teammates join with their own tower bags. Everyone shares one field and base, "
-                     "but burgers and tower limits are individual. Use the private **Match chat** thread to talk\n"
-                     "3. **Place tower**: tower -> column -> row\n"
-                     "4. Press **Start wave** (any teammate can do this)\n"
-                     "5. Towers shoot **up** their column. Don't let slimes reach the BASE!\n"
-                     "6. Only the match creator can **Pause** or **End match**. Everyone can still build while paused\n"
-                     "7. 🌙 **Night**: in some waves the top of the field is covered and you can't see the slimes there. "
+        parts.append("1. Press **START A GAME**, pick a mode, map, towers and speed\n"
+                     "2. **Place tower**: tower -> column -> row\n"
+                     "3. Press **Start wave**\n"
+                     "4. Towers shoot **up** their column. Don't let slimes reach the BASE!\n"
+                     "5. **Pause** stops the battle, you can still build\n"
+                     "6. 🌙 **Night**: in some waves the top of the field is covered and you can't see the slimes there. "
                      "Nighter Slimes make the same darkness when they die")
     elif tab == "enemies":
         for key, slime in SLIMES.items():
@@ -3197,8 +2573,7 @@ def guide_pages(guild, tab) -> list[str]:
         parts.append(f"{dirt(guild)} Slimes walk on dirt, you can't build there, so nobody can spawn-kill!\n"
                      f"*The mode and the map are separate: you can play Hard mode on the Easy Map. "
                      f"When you start a match you vote for the map: three random maps, Skip gives you three new ones "
-                     f"(up to {MAX_SKIPS} times). In Duo/Trio, only the party creator votes. "
-                     f"Only the Christmas mode uses the Snow Map.*")
+                     f"(up to {MAX_SKIPS} times). Only the Christmas mode uses the Snow Map.*")
     pages, current = [], ""
     for part in parts:                                          # an embed holds 4096 characters
         if current and len(current) + len(part) + 2 > 3500:
@@ -3286,46 +2661,6 @@ class LeaderboardView(OwnedView):
         return callback
 
 
-def coop_leaderboard_embed(guild, party_size, scope):
-    key = week_key() if scope == "week" else "all"
-    title = "Weekly" if scope == "week" else "All Time"
-    party = "Duo" if party_size == 2 else "Trio"
-    text = f"## 🏆 Co-op Endless Leaderboard\n**{party} · {title}**"
-    if scope == "week": text += f" · resets <t:{next_reset()}:R>"
-    text += "\n\n"
-    rows = _db.conn.execute("SELECT members, best FROM tds_coop_endless WHERE guild_id=? AND party_size=? AND scope=? "
-                            "ORDER BY best DESC, at ASC LIMIT 10", (guild.id, party_size, key)).fetchall()
-    medals = ["🥇", "🥈", "🥉"]
-    if rows:
-        for n, (raw_members, best) in enumerate(rows):
-            try: ids = json.loads(raw_members)
-            except (TypeError, ValueError): ids = []
-            names = ", ".join(_name(guild, int(uid)) for uid in ids) or "Unknown team"
-            place = medals[n] if n < 3 else f"`{n + 1}.`"
-            text += f"{place} **{names}**: Wave {best}\n"
-    else:
-        text += "*No co-op teams have a record yet.*\n"
-    text += "\n*Co-op records are separate from Solo. Weekly Solo rewards are not awarded here.*"
-    return discord.Embed(description=text, colour=COLOUR)
-
-
-class CoopLeaderboardView(OwnedView):
-    def __init__(self, uid, party_size=2, scope="week"):
-        super().__init__(uid, timeout=600)
-        for size, name in ((2, "Duo"), (3, "Trio")):
-            style = discord.ButtonStyle.primary if size == party_size else discord.ButtonStyle.secondary
-            button(self, name, self.show(size, scope), style, row=0)
-        for value, label in (("week", "Weekly"), ("all", "All Time")):
-            style = discord.ButtonStyle.primary if value == scope else discord.ButtonStyle.secondary
-            button(self, label, self.show(party_size, value), style, row=1)
-
-    def show(self, party_size, scope):
-        async def callback(i):
-            await i.response.edit_message(embed=coop_leaderboard_embed(i.guild, party_size, scope),
-                                          view=CoopLeaderboardView(self.owner_id, party_size, scope))
-        return callback
-
-
 async def award_last_week(guild):
     """Gives the reward tower of last week to the best Endless player of that week (once per week)."""
     last = previous_week_key()
@@ -3372,20 +2707,17 @@ class HubView(discord.ui.View):
         button(self, "PANCAKES INTO MUPS", self.exchange, custom_id="nsd_exchange")
         button(self, "GUIDE", self.guide, custom_id="nsd_guide", row=1, emoji="📖")
         button(self, "ENDLESS LEADERBOARD", self.leaderboard, custom_id="nsd_leaderboard", row=1, emoji="🏆")
-        button(self, "CO-OP LEADERBOARD", self.coop_leaderboard, custom_id="nsd_coop_leaderboard", row=2, emoji="👥")
 
     async def start(self, i):
         game = GAMES.get((i.guild.id, i.user.id))
         if game:
             await i.response.send_message(f"You already have a running match: {game.channel.mention}", ephemeral=True); return
-        if (i.guild.id, i.user.id) in LOBBY_BY_PLAYER:
-            await i.response.send_message("You are already in a party lobby!", ephemeral=True); return
         view = StartView(i.user)
         await i.response.send_message(view.text(), view=view, ephemeral=True)
 
     async def shop(self, i):
-        if player_is_busy(i.guild.id, i.user.id):
-            await i.response.send_message("The shop is closed while you're in a lobby or match!", ephemeral=True); return
+        if (i.guild.id, i.user.id) in GAMES:
+            await i.response.send_message("The shop is closed while you're in a match!", ephemeral=True); return
         await i.response.send_message(embed=shop_embed(i.guild, i.user.id), view=ShopView(i.guild, i.user.id), ephemeral=True)
 
     async def guide(self, i):
@@ -3394,10 +2726,6 @@ class HubView(discord.ui.View):
     async def leaderboard(self, i):
         await i.response.send_message(embed=leaderboard_embed(i.guild, i.user.id, "week"),
                                       view=LeaderboardView(i.user.id, "week"), ephemeral=True)
-
-    async def coop_leaderboard(self, i):
-        await i.response.send_message(embed=coop_leaderboard_embed(i.guild, 2, "week"),
-                                      view=CoopLeaderboardView(i.user.id, 2, "week"), ephemeral=True)
 
     async def exchange(self, i):
         await i.response.send_message(embed=ExchangeView.embed(i.guild, i.user.id), view=ExchangeView(i.user.id), ephemeral=True)
@@ -3409,11 +2737,10 @@ def hub_embed(guild) -> discord.Embed:
             "**ABOUT --**\n"
             "*NSD (Niko's Slime Defense) is a wave defense minigame where you defend your base "
             "against evil slimes! You can buy new towers and upgrades which will increase your chances to win! "
-            "Currently there are 5 modes: EASY / MEDIUM / HARD / INSANITY / ENDLESS and 11 regular maps, plus the "
+            "Currently there are 5 modes: EASY / MEDIUM / HARD / INSANITY / ENDLESS and 3 maps, plus the "
             "🎄 CHRISTMAS event with its own Snow Map. You can play all of them! "
             "Classic modes (Easy, Medium, Hard, Insanity) give you a bigger reward after completion, "
-            "and every map changes your reward! Solo and Co-op Endless have separate leaderboards; the weekly special tower "
-            "is awarded from the Solo leaderboard only!*\n\n"
+            "and every map changes your reward! The best Endless player of the week wins a special tower!*\n\n"
             "**Click the buttons below to start a game, open the shop or more!**")
     # custom emojis don't render in embed titles reliably, so the heading lives in the description
     heading = f"## {slime_icon(guild, 'classic')} NIKO'S SLIME DEFENSE {niko(guild)}\n\n"

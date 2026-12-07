@@ -83,7 +83,7 @@ REPEAT_SCALE = 0.5                 # every next clear of the event pays half
 EVENT_ONLY = ("bow", "frozed", "gift2")   # these slimes only come in the Christmas event and in Endless
 
 TICK = 0.5                         # seconds per game step
-RENDER_EVERY = 1.1                 # seconds between message edits (Discord rate limits)
+RENDER_EVERY = 2.5                 # seconds between game-screen edits to reduce Discord HTTP 429s
 SPEEDS = (1, 2)                    # picked before a match; balance is the same on every speed
 DEFAULT_SPEED = 2
 IDLE_LIMIT = 30 * 60               # paused / waiting this long = the match ends

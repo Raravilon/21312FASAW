@@ -16,6 +16,9 @@ import discord
 from discord import app_commands
 from discord.ext import tasks
 
+import items
+import reactroles
+import serverlogs
 import tds
 
 # ======================================================================
@@ -51,8 +54,6 @@ JOINED_ROLE_NAME = os.getenv("JOINED_ROLE_NAME", "Just joined!")
 NEWCOMER_ROLE_NAME = os.getenv("NEWCOMER_ROLE_NAME", "Newcomer :3")
 MUTED_ROLE_NAME = os.getenv("MUTED_ROLE_NAME", "Muted")
 
-# "Night" for Moon Caramel is 22:00-06:00 in UTC plus this offset (in hours)
-NIGHT_UTC_OFFSET = int(os.getenv("NIGHT_UTC_OFFSET", "0"))
 
 # Level rewards. Names are matched ignoring case, emojis and punctuation, so
 # "MAPLE SYROUP" finds "🍁 MAPLE SYROUP 🍁".
@@ -81,28 +82,21 @@ FLOOD_WINDOW = 120               # ... within this many seconds = flooding
 FLOOD_PAUSE_SECONDS = 2 * 3600   # no XP for 2 hours
 
 # Cobweb Cotton Candy triggers after this many XP messages in the last hour
-COBWEB_GAINS = 50
 
 # Voice also gives a little XP (only with 2+ people who can hear). 0 = no voice XP.
 VOICE_XP_PER_MINUTE = 5
 
-# Text XP (and Mups) can be limited to some channels: a channel counts if its name
+# Text XP can be limited to some channels: a channel counts if its name
 # contains one of these words (decorations like "┊✦〉" don't matter), e.g.
 # XP_CHANNELS = ["general", "meme-stuff"]. An empty list means XP in every channel.
 XP_CHANNELS = []
 
-# Mups are only given for "real" messages (letters, not a repeat of a recent message)
+# "Real" messages (letters, not a repeat) count for the message wallet and the tree
 MIN_LETTERS = 2
 MIN_UNIQUE_LETTERS = 2
 SPAM_HISTORY = 5
 SIMILARITY_LIMIT = 0.85
 
-# CURRENCY (Fast):
-MESSAGES_PER_MUPS = 25
-MUPS_REWARD = 15
-MUPS_ELIGIBLE_PER_HOUR = 60     # only the first 60 XP gains per hour count towards Mups
-VOICE_SECONDS_PER_VUPS = 1800
-VUPS_REWARD = 1
 
 VOICE_MAX_LIMIT = 10
 VOICE_IDLE_SECONDS = 6 * 60 * 60
@@ -155,17 +149,9 @@ intents.message_content = True
 
 # /daily
 DAILY_COOLDOWN = 24 * 3600
-DAILY_COOLDOWN_TRUFFLE = 19 * 3600     # Witch Hat Truffle
 DAILY_WINDOW = 36 * 3600               # the streak survives this long after the last claim (24h cooldown + 12h)
-DAILY_WINDOW_COCOA = 40 * 3600         # Cauldron Cocoa (+4h)
-DAILY_BASE_MUPS = 0.5
-DAILY_BASE_VUPS = 0.1
-DAILY_MUPS_STEP = 0.01                 # per streak day
-DAILY_VUPS_STEP = 0.01                 # per 2 streak days
-DAILY_BASE_XP = 1                      # XP from /daily at streak 1
-DAILY_XP_STEP = 0.5                    # +0.5 XP every 2 streak days
-
-WEEK_SECONDS = 7 * 24 * 3600
+DAILY_HP = 15
+DAILY_MESSAGES = 20
 
 
 # ======================================================================
@@ -323,16 +309,6 @@ class Database:
             )
             """
         )
-        self.conn.execute("CREATE TABLE IF NOT EXISTS fish_caught (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, fish_key TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, best_kg REAL NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, user_id, fish_key))")
-        self.conn.execute("CREATE TABLE IF NOT EXISTS fish_items (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, item_key TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, user_id, item_key))")
-        self.conn.execute("CREATE TABLE IF NOT EXISTS fish_rods (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, rod_key TEXT NOT NULL, PRIMARY KEY (guild_id, user_id, rod_key))")
-        self.conn.execute("CREATE TABLE IF NOT EXISTS fish_baits (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, bait_key TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, user_id, bait_key))")
-        self.conn.execute("CREATE TABLE IF NOT EXISTS fish_catch_events (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, fish_key TEXT NOT NULL, kg REAL NOT NULL, weather TEXT NOT NULL DEFAULT 'clear', is_night INTEGER NOT NULL DEFAULT 0, bait_key TEXT NOT NULL DEFAULT '', shiny INTEGER NOT NULL DEFAULT 0, mutation TEXT NOT NULL DEFAULT '', caught_at INTEGER NOT NULL)")
-        self.conn.execute("CREATE TABLE IF NOT EXISTS fishing_quests (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, quest_key TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', started_at INTEGER NOT NULL, completed_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, user_id))")
-        self.conn.execute("CREATE TABLE IF NOT EXISTS fishing_quest_history (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, quest_key TEXT NOT NULL, completed_at INTEGER NOT NULL, PRIMARY KEY (guild_id, user_id, quest_key))")
-        self.conn.execute("CREATE TABLE IF NOT EXISTS fishing_weekly (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, week_key TEXT NOT NULL, quest_key TEXT NOT NULL, claimed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, user_id, week_key))")
-        self.conn.execute("CREATE TABLE IF NOT EXISTS fishing_item_events (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, item_key TEXT NOT NULL, caught_at INTEGER NOT NULL)")
-        self.conn.execute("CREATE TABLE IF NOT EXISTS fishing_server_settings (guild_id INTEGER PRIMARY KEY, next_boss TEXT NOT NULL DEFAULT '')")
         self.conn.execute("CREATE TABLE IF NOT EXISTS gifts (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, gift TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (guild_id, user_id, gift))")
         self.conn.execute("CREATE TABLE IF NOT EXISTS event_state (guild_id INTEGER NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL DEFAULT '', PRIMARY KEY (guild_id, key))")
 
@@ -373,10 +349,6 @@ class Database:
             (guild_id, user_id),
         )
 
-    def calendar_currency_mult(self, guild_id: int, user_id: int) -> float:
-        if time.time() >= self.get_flag(guild_id, user_id, "christmas_boost_end"):
-            return 1.0
-        return 1.0 + self.get_flag(guild_id, user_id, "christmas_currency_boost") + self.get_flag(guild_id, user_id, "christmas_all_boost")
 
     # ----- flags -----
     def get_flag(self, guild_id: int, user_id: int, key: str, default: float = 0.0) -> float:
@@ -393,29 +365,13 @@ class Database:
         )
         self.conn.commit()
 
-    def add_message(self, guild_id: int, user_id: int, pings: int, xp_gain: int, counted: bool = True,
-                    booster_mult: float = 1.0, count_for_mups: bool = True):
-        self._ensure(guild_id, user_id)
-        old_xp, old_xp_messages = self.conn.execute(
-            "SELECT xp, xp_messages FROM users WHERE guild_id = ? AND user_id = ?",
-            (guild_id, user_id),
-        ).fetchone()
-
-        new_xp_messages = old_xp_messages + (1 if (xp_gain > 0 and count_for_mups) else 0)
-
-        cycles_old = old_xp_messages // MESSAGES_PER_MUPS
-        cycles_new = new_xp_messages // MESSAGES_PER_MUPS
-
-        global_curr = float(self.get_setting("global_curr_mult", "1.0"))
-        mups_gain = round((cycles_new - cycles_old) * MUPS_REWARD * booster_mult * global_curr * self.calendar_currency_mult(guild_id, user_id), 2)
-
-        self.conn.execute(
-            "UPDATE users SET messages = messages + 1, pings = pings + ?, xp = xp + ?, "
-            "xp_messages = ?, mups = ROUND(mups + ?, 2) WHERE guild_id = ? AND user_id = ?",
-            (pings, xp_gain, new_xp_messages, mups_gain, guild_id, user_id),
-        )
+    def add_message(self, guild_id: int, user_id: int, pings: int, xp_gain: int):
+        """Counts one message. Returns (old_xp, new_xp)."""
+        old_xp, new_xp = self.add_xp(guild_id, user_id, xp_gain)
+        self.conn.execute("UPDATE users SET messages = messages + 1, pings = pings + ? WHERE guild_id = ? AND user_id = ?",
+                          (pings, guild_id, user_id))
         self.conn.commit()
-        return old_xp, old_xp + xp_gain, mups_gain
+        return old_xp, new_xp
 
     def add_xp(self, guild_id: int, user_id: int, amount: int):
         """Add XP without counting a message (voice XP). Returns (old_xp, new_xp)."""
@@ -431,25 +387,11 @@ class Database:
         self.conn.commit()
         return old_xp, new_xp
 
-    def add_voice(self, guild_id: int, user_id: int, seconds: int, booster_mult: float = 1.0):
+    def add_voice(self, guild_id: int, user_id: int, seconds: int):
         self._ensure(guild_id, user_id)
-        old_seconds = self.conn.execute(
-            "SELECT voice_seconds FROM users WHERE guild_id = ? AND user_id = ?",
-            (guild_id, user_id),
-        ).fetchone()[0]
-
-        new_seconds = old_seconds + seconds
-        global_curr = float(self.get_setting("global_curr_mult", "1.0"))
-
-        vups_gain = round((new_seconds // VOICE_SECONDS_PER_VUPS - old_seconds // VOICE_SECONDS_PER_VUPS) * VUPS_REWARD * booster_mult * global_curr * self.calendar_currency_mult(guild_id, user_id), 2)
-
-        self.conn.execute(
-            "UPDATE users SET voice_seconds = ?, vups = ROUND(vups + ?, 2) "
-            "WHERE guild_id = ? AND user_id = ?",
-            (new_seconds, vups_gain, guild_id, user_id),
-        )
+        self.conn.execute("UPDATE users SET voice_seconds = voice_seconds + ? WHERE guild_id = ? AND user_id = ?",
+                          (seconds, guild_id, user_id))
         self.conn.commit()
-        return vups_gain
 
     def get(self, guild_id: int, user_id: int):
         row = self.conn.execute(
@@ -828,45 +770,8 @@ db = Database(DB_PATH)
 # ======================================================================
 #  Christmas 2026 event data
 # ======================================================================
-GIFTS = [
-    ("frozen_coin", "Frozen Coin"), ("gingerbread_cat", "Gingerbread Cat"),
-    ("snowflake", "Snowflake"), ("frosted_candy_cane", "Frosted Candy Cane"),
-    ("mittens", "Mittens"), ("tiny_present", "Tiny Present"),
-    ("present", "Present"), ("big_present", "Big Present"),
-    ("sea_orb", "Sea Orb"), ("yapping_orb", "Yapping Orb"),
-    ("emojier_orb", "Emojier Orb"), ("rich_orb", "Rich Orb"),
-    ("cat_orb", "Cat Orb"), ("friendly_orb", "Friendly Orb"),
-    ("holiday_sweater", "Holiday Sweater"), ("star_ornament", "Star Ornament"),
-    ("elf_hat", "Elf Hat"), ("golden_bell", "Golden Bell"),
-    ("north_star", "North Star"), ("maple_snowman", "Maple Snowman"),
-]
-GIFT_NAMES = dict(GIFTS)
-GIFT_INFO = {
-    "frozen_coin": "+10% currency, but a 50% chance to receive no currency.",
-    "gingerbread_cat": "Changes /pat into a festive Gingerbread Cat interaction.",
-    "snowflake": "Stackable event currency. Snowflakes also improve the Christmas Tree.",
-    "frosted_candy_cane": "35% chance for /daily to give double rewards.",
-    "mittens": "Christmas fish bite 50% more often.",
-    "tiny_present": "Reply to someone to give them a Tiny Present.",
-    "present": "Reply to someone to give them a Present.",
-    "big_present": "Reply to someone to give them a Big Present.",
-    "holiday_sweater": "+15 luck everywhere.",
-    "sea_orb": "A rare Sea Orb from fishing.",
-    "yapping_orb": "A Yapping Orb from chatting.",
-    "emojier_orb": "An Emojier Orb from emojis and reactions.",
-    "rich_orb": "A Rich Orb from shopping.",
-    "cat_orb": "A Cat Orb from making the bot meow.",
-    "friendly_orb": "A Friendly Orb from /hug or /pat.",
-    "star_ornament": "Collect six different Orbs for its milestone rewards.",
-    "elf_hat": "/daily cooldown becomes 15 hours.",
-    "golden_bell": "Use /golden_bell: +20 fishing luck and +20% present rewards for one week.",
-    "north_star": "Upgrades the JollyJaw Rod: +40 Luck and Christmas fish bite 25% more.",
-    "maple_snowman": "A rare festive collector gift.",
-}
 TREE_LEVEL_XP = 115
 
-def gift_name(key: str) -> str:
-    return GIFT_NAMES.get(key, key)
 
 # ======================================================================
 #  Level math and formatting
@@ -1023,160 +928,35 @@ async def mod_log(guild: discord.Guild, title: str, description: str):
     try: await channel.send(embed=discord.Embed(title=title, description=description, colour=PINK))
     except (discord.Forbidden, discord.HTTPException): pass
 
-# ======================================================================
-#  Shop Data (Packs) - prices already raised: <400 Mups +180% (x2.8), >=400 +70% (x1.7)
-#  Role shop works like fish daily (merchant): only 3 items per day, refresh 00:00 UTC
-# ======================================================================
-SHOP_CATEGORIES = {
-    "expie": {
-        "label": "Expie Collection",
-        "flag": "NEW",
-        "items": [
-            {"key": "expie_heart", "name": "Expie Heart", "emoji": "Expie_Heart", "role": "Expie Heart", "description": "idk jsut a hearatea weeweweweewe", "mups": 14, "vups": 0},
-            {"key": "brain_damage", "name": "BRAIN DAMAGE", "emoji": "BRAIN_DAMAGE", "role": "BRAIN DAMAGE", "description": "Brain.exe has stopped working", "mups": 56, "vups": 0},
-            {"key": "blehh_expie", "name": "Blehh Expie", "emoji": "De_plehxpie", "role": "Blehh Expie", "description": "Blehhh!", "mups": 140, "vups": 70},
-        ],
-    },
-    "other": {
-        "label": "Other",
-        "flag": "",
-        "items": [
-            {"key": "cool_femboy", "name": "Cool femboy", "emoji": "Da_cool_femboy", "role": "Cool femboy", "description": "Da cool femboy!", "mups": 84, "vups": 0},
-            {"key": "maplet", "name": "Maplet", "emoji": "Silly_Critter", "role": "Maplet", "description": "Little Maplefuw", "mups": 14, "vups": 0},
-            {"key": "black_catplush", "name": "Black CatPlush", "emoji": "Black_Catplush", "role": "Black CatPlush", "description": "A soft black cat plush!", "mups": 560, "vups": 0},
-            {"key": "blue_catplush", "name": "Blue CatPlush", "emoji": "Blue_catplush", "role": "Blue CatPlush", "description": "A soft blue cat plush!", "mups": 560, "vups": 0},
-        ],
-    },
-    "silly": {
-        "label": "Silly Collection",
-        "flag": "",
-        "items": [
-            {"key": "blahaj_laying", "name": "Blahaj Laying", "emoji": "Blahaj_laying", "role": "Blahaj Laying", "description": "Classic?", "mups": 28, "vups": 0},
-            {"key": "sus_cat", "name": "Sus cat", "emoji": "Cat_Sus", "role": "Sus cat", "description": "Looks suspicious.... Is probably fine...?", "mups": 420, "vups": 140},
-            {"key": "true", "name": "TRUE...", "emoji": "De_true", "role": "TRUE...", "description": "who is he.?", "mups": 700, "vups": 0},
-            {"key": "meowzer", "name": "Meowzer", "emoji": "meoww", "role": "Meowzer", "description": "Meow meow meow!", "mups": 280, "vups": 0},
-        ],
-    },
-    "minecraft": {
-        "label": "Minecraft Collection",
-        "flag": "NEW",
-        "items": [
-            {"key": "applepan", "name": "ApplePan", "emoji": "Minecraft_Apple", "role": "ApplePan", "description": "Minecraft apple, nom nom!", "mups": 840, "vups": 0},
-        ],
-    },
-    "furry": {
-        "label": "Furry Collection",
-        "flag": "NEW",
-        "items": [
-            {"key": "cardboard_silly", "name": "Cardboard silly", "emoji": "Cardboard_silly", "role": "Cardboard silly", "description": "A silly critter in a cardboard box!", "mups": 935, "vups": 17},
-        ],
-    },
-    "boykisser": {
-        "label": "Boykisser Collection",
-        "flag": "",
-        "items": [
-            {"key": "shy_boykisser", "name": "Shy Boykisser", "emoji": "Shy_kisser", "role": "Shy Boykisser", "description": "For the shy ones ~w~", "mups": 56, "vups": 0},
-            {"key": "blahaj_boykisser", "name": "Blahaj Boykisser", "emoji": "BoykisserBlahaj", "role": "Blahaj Boykisser", "description": "Hugg da sharkw!", "mups": 56, "vups": 0},
-            {"key": "paws_boykisser", "name": "Paws Boykisser", "emoji": "Paws_Boykisser", "role": "Paws Boykisser", "description": "Show them your paws", "mups": 126, "vups": 6},
-            {"key": "kiss_boykisser", "name": "Kiss boykisser", "emoji": "kissing_boykisser", "role": "Kiss boykisser", "description": "Kissing boykisser near you!", "mups": 168, "vups": 28},
-            {"key": "ice_cream_boykisser", "name": "Ice Cream Boykisser", "emoji": "icecreambkisser", "role": "Ice Cream Boykisser", "description": "Kisser in da ice cream ^^", "mups": 140, "vups": 0},
-        ],
-    },
-    "wyph": {
-        "label": "WYPH COLLECTION?",
-        "flag": "",
-        "items": [
-            {"key": "wyphlet", "name": "Wyphlet", "emoji": "Wyphlet", "role": "Wyphlet", "description": "WAIT... A REAL WYP-", "mups": 850, "vups": 850},
-        ],
-    },
-    "plushie": {
-        "label": "Plushie Collection",
-        "flag": "NEW",
-        "items": [
-            {"key": "niko_crying", "name": "Niko crying", "emoji": "Niko_crying", "role": "Niko crying", "description": "shhh... it's okay :(", "mups": 1132, "vups": 17},
-            {"key": "niko_uh", "name": "Niko uh...", "emoji": "Niko_uh", "role": "Niko uh...", "description": "uh... hi?", "mups": 755, "vups": 0},
-            {"key": "teto_plush", "name": "Teto Plush", "emoji": "Teto_Plush", "role": "Teto Plush", "description": "Teto!!", "mups": 1681, "vups": 0},
-            {"key": "guitar_miku", "name": "Guitar Miku", "emoji": "Guitar_Miku", "role": "Guitar Miku", "description": "Rock on!", "mups": 2380, "vups": 0},
-            {"key": "blue_plushie", "name": "BLUE PLUSHIE", "emoji": "BLUE_PLUSHIE", "role": "BLUE PLUSHIE", "description": "So blue, so soft!", "mups": 560, "vups": 0},
-            {"key": "black_plushie", "name": "BLACK PLUSHIE", "emoji": "BLACK_PLUSHIE", "role": "BLACK PLUSHIE", "description": "So dark, so soft!", "mups": 557, "vups": 0},
-        ],
-    },
-
-}
-
-# Seasonal collections are shown in the same category picker as the existing role collections.
-SHOP_CATEGORIES["christmas"] = {
-    "label": "Christmas Collection",
-    "flag": "EVENT",
-    "items": [
-        {"key": "jolly_miao_miao", "name": "Jolly Miao Miao snow leopard", "emoji": "jolly_meao", "role": "Jolly Miao Miao snow leopard", "description": "A very festive snow leopard.", "mups": 2000, "vups": 0},
-        {"key": "lonely_winter", "name": "Lonely Winter", "emoji": "lonelychristmas", "role": "Lonely Winter", "description": "A tiny winter friend.", "mups": 1, "vups": 0},
-        {"key": "jolly_sillines", "name": "Jolly Sillines", "emoji": "jolly_sillines", "role": "Jolly Sillines", "description": "Maximum holiday silliness.", "mups": 67, "vups": 0},
-        {"key": "jolly_wolf", "name": "Jolly Wolf", "emoji": "Jolly Wolf", "role": "Jolly Wolf", "description": "A wolf in a holiday mood.", "mups": 1400, "vups": 0},
-    ],
-}
-SHOP_CATEGORIES["furry"]["items"].append(
-    {"key": "jolly_wolf_furry", "name": "Jolly Wolf", "emoji": "Jolly Wolf", "role": "Jolly Wolf", "description": "A festive furry collection role.", "mups": 1400, "vups": 0})
-def get_active_shop_categories():
-    # Keep the daily shelf, while also exposing the permanent collection selector.
-    try:
-        daily = daily_shop_items()
-    except Exception:
-        daily = []
-    active = {}
-    if daily:
-        active["daily"] = {"label": "Daily Shop", "flag": "3 items, refresh 00:00 UTC", "items": daily}
-
-    # Permanent collections remain available beside the daily shelf.
-    now = time.time()
-    for key, data in SHOP_CATEGORIES.items():
-        if "expiry" in data and now > data["expiry"]: continue
-        active[key] = {"label": data["label"], "flag": data.get("flag", ""), "items": list(data["items"])}
-    try:
-        raw = db.get_setting("custom_shop_items", "[]")
-        custom = json.loads(raw) if raw else []
-    except (ValueError, TypeError):
-        custom = []
-    if custom:
-        other = active.setdefault("other", {"label": "Other", "flag": "", "items": []})
-        seen = {item.get("key") for cat in active.values() for item in cat["items"]}
-        for item in custom:
-            if isinstance(item, dict) and item.get("key") and item.get("key") not in seen:
-                seen.add(item["key"])
-                other["items"].append(item)
-    return active
-def daily_shop_items() -> list[dict]:
-    # Like fish merchant_specials: deterministic 3 random items per UTC day.
-    import json as _j
-    pool = [it for cat in SHOP_CATEGORIES.values() for it in cat["items"]]
-    try: pool += _j.loads(db.get_setting("custom_shop_items", "[]"))
-    except Exception: pass
-    if not pool: return []
-    day = int(time.time() // 86400)
-    r = random.Random(20_000 + day)
-    return r.sample(pool, min(3, len(pool)))
-
-
-def get_custom_shop_items() -> list[dict]:
-    try:
-        raw = db.get_setting("custom_shop_items", "[]")
-        items = json.loads(raw) if raw else []
-    except (ValueError, TypeError):
-        return []
-    return [i for i in items if isinstance(i, dict) and i.get("key")]
-
-
-def save_custom_shop_items(items: list[dict]):
-    db.set_setting("custom_shop_items", json.dumps(items))
-
-
-def find_shop_item(key: str) -> dict | None:
-    for cat in get_active_shop_categories().values():
-        for item in cat["items"]:
-            if item.get("key") == key:
-                return item
-    return None
-
+# Name emoji roles bought in the old shop (people keep them and can still switch in /profile)
+NAME_EMOJI_ROLES = [
+    ('Expie Heart', 'Expie Heart'),
+    ('BRAIN DAMAGE', 'BRAIN DAMAGE'),
+    ('Blehh Expie', 'Blehh Expie'),
+    ('Cool femboy', 'Cool femboy'),
+    ('Maplet', 'Maplet'),
+    ('Black CatPlush', 'Black CatPlush'),
+    ('Blue CatPlush', 'Blue CatPlush'),
+    ('Blahaj Laying', 'Blahaj Laying'),
+    ('Sus cat', 'Sus cat'),
+    ('TRUE...', 'TRUE...'),
+    ('Meowzer', 'Meowzer'),
+    ('ApplePan', 'ApplePan'),
+    ('Cardboard silly', 'Cardboard silly'),
+    ('Shy Boykisser', 'Shy Boykisser'),
+    ('Blahaj Boykisser', 'Blahaj Boykisser'),
+    ('Paws Boykisser', 'Paws Boykisser'),
+    ('Kiss boykisser', 'Kiss boykisser'),
+    ('Ice Cream Boykisser', 'Ice Cream Boykisser'),
+    ('Wyphlet', 'Wyphlet'),
+    ('Niko crying', 'Niko crying'),
+    ('Niko uh...', 'Niko uh...'),
+    ('Teto Plush', 'Teto Plush'),
+    ('Guitar Miku', 'Guitar Miku'),
+    ('BLUE PLUSHIE', 'BLUE PLUSHIE'),
+    ('BLACK PLUSHIE', 'BLACK PLUSHIE'),
+    ('Jolly Wolf', 'Jolly Wolf'),
+]
 
 # ======================================================================
 #  Self-assign roles & Profile Edit
@@ -1243,15 +1023,10 @@ class EmojiSelect(discord.ui.Select):
         self.all_emoji_roles = []
         options = [discord.SelectOption(label="None", value="None")]
 
-        all_items = []
-        for cat_data in SHOP_CATEGORIES.values():
-            all_items.extend(cat_data["items"])
-        pass   # event-only name emojis (not sold in the shop)
-
         seen = set()
         default_used = False
-        for item in all_items:
-            role = find_shop_role(guild, item["role"])
+        for label, role_name in NAME_EMOJI_ROLES:
+            role = find_shop_role(guild, role_name)
             if role is None or role.id in seen: continue
             seen.add(role.id)
             self.all_emoji_roles.append(role)
@@ -1259,7 +1034,7 @@ class EmojiSelect(discord.ui.Select):
                 # Only ONE default value is allowed in a single-choice menu
                 is_default = not default_used
                 default_used = True
-                options.append(discord.SelectOption(label=item["name"], value=str(role.id), default=is_default))
+                options.append(discord.SelectOption(label=label, value=str(role.id), default=is_default))
 
         if len(options) == 1:
             options = [discord.SelectOption(label="You don't own any name emojis", value="None")]
@@ -1286,14 +1061,13 @@ class EmojiSelect(discord.ui.Select):
         for option in self.options: option.default = (option.value == val)
         await interaction.response.edit_message(content="Saved! Name emoji updated.", view=self.view)
 
-class NameChangeModal(discord.ui.Modal, title="Change your name (100 Mups)"):
+class NameChangeModal(discord.ui.Modal, title="Change your name (100 messages)"):
     new_name = discord.ui.TextInput(label="New Name", placeholder="Enter your new nickname...", max_length=32, required=True)
     async def on_submit(self, interaction: discord.Interaction):
         member = interaction.user
         guild = interaction.guild
-        data = db.get(guild.id, member.id)
-        if data["mups"] < 100:
-            await interaction.response.send_message("You don't have 100 Mups for this!", ephemeral=True)
+        if items.wallet(guild.id, member.id) < 100:
+            await interaction.response.send_message("You need 100 messages to spend for this!", ephemeral=True)
             return
         try: await member.edit(nick=self.new_name.value.strip(), reason="Bought name change")
         except discord.Forbidden:
@@ -1302,15 +1076,13 @@ class NameChangeModal(discord.ui.Modal, title="Change your name (100 Mups)"):
         except discord.HTTPException:
             await interaction.response.send_message("Failed to change name.", ephemeral=True)
             return
-        db.spend(guild.id, member.id, 100, 0)
-        text = f"Your name has been changed to **{self.new_name.value.strip()}** for 100 Mups!"
-        back = gumdrop_refund(guild.id, member.id, 100, 0)
-        if back: text += f"\n{back}"
+        items.add_wallet(guild.id, member.id, -100)
+        text = f"Your name has been changed to **{self.new_name.value.strip()}** for 100 messages!"
         await interaction.response.send_message(text, ephemeral=True)
 
 class EditNameButton(discord.ui.Button):
     def __init__(self):
-        super().__init__(label="Edit your name! (100 Mups)", style=discord.ButtonStyle.success, row=3)
+        super().__init__(label="Edit your name! (100 messages)", style=discord.ButtonStyle.success, row=3)
     async def callback(self, interaction: discord.Interaction):
         await interaction.response.send_modal(NameChangeModal())
 
@@ -1542,8 +1314,12 @@ class GetRolesView(discord.ui.View):
 # ======================================================================
 class SillyBot(discord.Client):
     def __init__(self):
-        super().__init__(intents=intents)
+        super().__init__(intents=intents, max_messages=10000)   # bigger cache = better delete logs
         self.tree = app_commands.CommandTree(self)
+
+    def dispatch(self, event, /, *args, **kwargs):
+        super().dispatch(event, *args, **kwargs)
+        serverlogs.handle(event, args)
 
     async def setup_hook(self):
         self.add_view(VerifyView())
@@ -1554,12 +1330,12 @@ class SillyBot(discord.Client):
         self.add_view(CalendarView())
         self.add_view(TreeView())
         self.add_view(tds.HubView())
+        self.add_view(items.ShopOfferView())
         christmas_calendar.start()
         voice_tracker.start()
         voice_cleanup.start()
         mute_checker.start()
         reminder_loop.start()
-        treat_weekly.start()
         guild = discord.Object(id=GUILD_ID)
         self.tree.copy_global_to(guild=guild)
         await self.tree.sync(guild=guild)
@@ -1568,6 +1344,7 @@ class SillyBot(discord.Client):
         print(f"Bot is online as {self.user}")
         guild = self.get_guild(GUILD_ID)
         if guild is not None:
+            items.migrate(guild.id)
             await refresh_christmas_tree(guild, force=True)
             await tds.on_ready(guild)
 
@@ -1576,7 +1353,7 @@ client = SillyBot()
 # ======================================================================
 #  XP engine: every message gives XP, only flooding stops it
 # ======================================================================
-recent_messages: dict[tuple[int, int], deque] = {}               # for the "similar message" filter (Mups only)
+recent_messages: dict[tuple[int, int], deque] = {}               # for the "similar message" filter (wallet and tree only)
 xp_timestamps: dict[tuple[int, int], deque] = {}                 # XP gains in the last hour
 flood_times: dict[tuple[int, int], deque] = {}                   # times of the latest huge messages
 xp_paused_until: dict[tuple[int, int], float] = {}               # no XP until this time (flooding)
@@ -1591,7 +1368,7 @@ def letters_only(text: str) -> str:
     return re.sub(r"[\W\d_]+", "", text).lower()
 
 def is_real_message(key: tuple[int, int], content: str) -> bool:
-    """Used only for Mups: real letters and not a copy of a recent message."""
+    """Real letters and not a copy of a recent message."""
     letters = letters_only(content)
     if len(letters) < MIN_LETTERS or len(set(letters)) < MIN_UNIQUE_LETTERS: return False
     history = recent_messages.setdefault(key, deque(maxlen=SPAM_HISTORY))
@@ -1623,85 +1400,6 @@ def channel_gives_xp(channel) -> bool:
     return any(word.lower() in name for word in XP_CHANNELS)
 
 # --- end xp engine helpers ---
-
-
-# ======================================================================
-#  Treats: list, descriptions and buffs
-# ======================================================================
-# The 20 treats. They stay in the inventory after the event and their buffs keep working.
-TREATS = [
-    ("candy_bear", "Candy Bear"),
-    ("black_bombob", "Black Bombob"),
-    ("pumpkin_cookie", "Pumpkin Cookie"),
-    ("ghost_marshmallow", "Ghost Marshmallow"),
-    ("spooky_lollipop", "Spooky Lollipop"),
-    ("witch_hat_truffle", "Witch Hat Truffle"),
-    ("bat_wing_gummy", "Bat Wing Gummy"),
-    ("cat_paw_fudge", "Cat Paw Fudge"),
-    ("moon_caramel", "Moon Caramel"),
-    ("cursed_candy_corn", "Cursed Candy Corn"),
-    ("gloomy_gumdrop", "Gloomy Gumdrop"),
-    ("skeleton_biscuit", "Skeleton Biscuit"),
-    ("cobweb_cotton_candy", "Cobweb Cotton Candy"),
-    ("cauldron_cocoa", "Cauldron Cocoa"),
-    ("mummy_muffin", "Mummy Muffin"),
-    ("sugar_skull", "Sugar Skull"),
-    ("toffee_toad", "Toffee Toad"),
-    ("maple_taffy", "Maple Taffy"),
-    ("goober_jelly", "Goober Jelly"),
-    ("chocolate_pawprint", "Chocolate Pawprint"),
-]
-TREAT_KEYS = [key for key, _ in TREATS]
-TREAT_NAMES = dict(TREATS)
-
-TREAT_INFO = {
-    "candy_bear": "+2% XP gain.",
-    "black_bombob": "Every 5th XP message: 50% chance to double the XP, 50% chance to lose half of it.",
-    "pumpkin_cookie": "/award_cookie gives 2 cookies instead of 1.",
-    "ghost_marshmallow": "Tricks against you succeed 5% less often.",
-    "spooky_lollipop": "You get +1 XP every time someone pats you.",
-    "witch_hat_truffle": "Your /daily cooldown is 19h instead of 24h.",
-    "bat_wing_gummy": "If you get muted, your mute is 1% shorter.",
-    "cat_paw_fudge": "10% chance to double the Mups and Vups you gain.",
-    "moon_caramel": "At night (real life) you gain +5% more XP.",
-    "cursed_candy_corn": "+3% Mups and Vups gain, but -2% XP gain.",
-    "gloomy_gumdrop": "When you spend Mups or Vups, 10% chance to get half of them back.",
-    "skeleton_biscuit": "Takes 2 Mups and 1 Vups every week. With more than 100 Mups, 10% chance to give you 10 Mups.",
-    "cobweb_cotton_candy": "Talk too much and you get muted for 60 seconds, then +5% XP for an hour. (5h cooldown)",
-    "cauldron_cocoa": "Your daily streak lasts longer: 36h becomes 40h.",
-    "mummy_muffin": "Voice chats give you 10% more XP and voice time.",
-    "sugar_skull": "Your sent message can crumble away with 10% chance. (5h cooldown)",
-    "toffee_toad": "If your daily streak breaks, revive it once a month with /revive_streak.",
-    "maple_taffy": "Gives you a random shop item every week. Repeated items can happen.",
-    "goober_jelly": "The more you talk, the more XP you get per XP message (+0.001 XP for every message sent).",
-    "chocolate_pawprint": "When you pat someone, they get 1 XP.",
-}
-
-def treat_name(key: str) -> str:
-    return TREAT_NAMES.get(key, key)
-
-def is_night() -> bool:
-    hour = (datetime.datetime.now(datetime.timezone.utc).hour + NIGHT_UTC_OFFSET) % 24
-    return hour >= 22 or hour < 6
-
-def treat_currency_mult(treats: dict) -> float:
-    """Cursed Candy Corn (+3%) and Cat Paw Fudge (10% chance to double)."""
-    mult = 1.0
-    if "cursed_candy_corn" in treats: mult *= 1.03
-    if "cat_paw_fudge" in treats and random.random() < 0.10: mult *= 2
-    return mult
-
-def gumdrop_refund(guild_id: int, user_id: int, mups: float, vups: float) -> str | None:
-    """Gloomy Gumdrop: 10% chance to get half of the spent Mups/Vups back. Returns a text or None."""
-    if "gloomy_gumdrop" not in db.get_treats(guild_id, user_id): return None
-    if random.random() >= 0.10: return None
-    back_m, back_v = round(mups / 2, 2), round(vups / 2, 2)
-    if not back_m and not back_v: return None
-    db.add_currency(guild_id, user_id, back_m, back_v)
-    parts = []
-    if back_m: parts.append(f"{fmt_num(back_m)} Mups")
-    if back_v: parts.append(f"{fmt_num(back_v)} Vups")
-    return f"Your Gloomy Gumdrop gave back {' and '.join(parts)}!"
 
 
 # ======================================================================
@@ -1823,112 +1521,26 @@ async def add_calendar_role(member: discord.Member, role_id: int):
         except (discord.Forbidden, discord.HTTPException):
             pass
 
-async def apply_calendar_boost(guild_id: int, user_id: int, kind: str, percent: float, seconds: int):
-    key = f"christmas_{kind}_boost"
-    end_key = "christmas_boost_end"
-    now = int(time.time())
-    old_end = int(db.get_flag(guild_id, user_id, end_key))
-    if old_end <= now:
-        for old_kind in ("xp", "currency", "all"):
-            db.set_flag(guild_id, user_id, f"christmas_{old_kind}_boost", 0.0)
-    end = max(now, old_end) + seconds
-    old_value = float(db.get_flag(guild_id, user_id, key, 0.0))
-    db.set_flag(guild_id, user_id, key, old_value + percent)
-    db.set_flag(guild_id, user_id, end_key, end)
-
-ORNAMENT_ORBS = ("sea_orb", "yapping_orb", "emojier_orb", "rich_orb", "cat_orb", "friendly_orb")
-
-
-def grant_missing_orb(guild_id: int, user_id: int) -> str:
-    owned = db.get_gifts(guild_id, user_id)
-    missing = [key for key in ORNAMENT_ORBS if owned.get(key, 0) <= 0]
-    key = random.choice(missing or list(ORNAMENT_ORBS))
-    db.add_gift(guild_id, user_id, key)
-    return key
-
-
-def grant_missing_christmas_item(guild_id: int, user_id: int) -> str | None:
-    owned = db.get_gifts(guild_id, user_id)
-    candidates = [key for key, _ in GIFTS if key != "snowflake" and key not in owned]
-    if not candidates:
-        return None
-    key = random.choice(candidates)
-    db.add_gift(guild_id, user_id, key)
-    return key
-
 
 async def grant_calendar_reward(interaction: discord.Interaction, day: int) -> str:
     gid, uid = interaction.guild.id, interaction.user.id
-    member = interaction.user
-    if day == 1:
-        db.add_currency(gid, uid, 5, 5); db.add_gift(gid, uid, "star_ornament"); await apply_calendar_boost(gid, uid, "xp", 0.50, 5 * 60)
-        return "+5 Mups, +5 Vups, a 50% XP boost for 5 minutes and a Star Ornament."
-    if day == 2:
-        db.add_gift(gid, uid, "snowflake", 25); return "+25 Snowflakes."
-    if day == 3:
-        db.add_currency(gid, uid, 10, 0); await give_xp(member, 10); return "+10 Mups and +10 XP."
-    if day == 4:
-        db.add_gift(gid, uid, "tiny_present"); return "A Tiny Present."
-    if day == 5:
-        db.add_gift(gid, uid, "snowflake", 50); await apply_calendar_boost(gid, uid, "xp", 0.25, 10 * 60); return "+50 Snowflakes and a 25% XP boost for 10 minutes."
-    if day == 6:
-        db.add_currency(gid, uid, 25, 10); return "+25 Mups and +10 Vups."
-    if day == 7:
-        db.add_gift(gid, uid, "sea_orb"); return "A Sea Orb."
-    if day == 8:
-        db.add_gift(gid, uid, "present"); return "A Present."
-    if day == 9:
-        db.add_gift(gid, uid, "snowflake", 100); return "+100 Snowflakes."
-    if day == 10:
-        db.add_currency(gid, uid, 250, 0); await apply_calendar_boost(gid, uid, "xp", 0.15, 10 * 60); return "+250 Mups and a 15% XP boost for 10 minutes."
-    if day == 11:
-        await give_xp(member, 50); return "+50 XP."
-    if day == 12:
-        db.add_gift(gid, uid, "tiny_present"); return "A Tiny Present."
-    if day == 13:
-        db.add_gift(gid, uid, "snowflake", 250); return "+250 Snowflakes."
-    if day == 14:
-        db.add_gift(gid, uid, "yapping_orb"); return "A Yapping Orb."
-    if day == 15:
-        db.add_currency(gid, uid, 500, 25); await apply_calendar_boost(gid, uid, "currency", 0.70, 15 * 60); _rod_give(gid, uid, "jollyjaw"); return "+500 Mups, +25 Vups, a 70% currency boost for 15 minutes and the JollyJaw Rod."
-    if day == 16:
-        db.add_gift(gid, uid, "present"); return "A Present."
-    if day == 17:
-        db.add_gift(gid, uid, "snowflake", 500); return "+500 Snowflakes."
-    if day == 18:
-        await give_xp(member, 150); return "+150 XP."
-    if day == 19:
-        db.add_gift(gid, uid, "emojier_orb"); return "An Emojier Orb."
-    if day == 20:
-        orb = grant_missing_orb(gid, uid); db.add_gift(gid, uid, "snowflake", 1000); await apply_calendar_boost(gid, uid, "xp", 0.20, 60 * 60); return f"+1,000 Snowflakes, a {gift_name(orb)} and a 20% XP boost for 1 hour."
-    if day == 21:
-        db.add_gift(gid, uid, "big_present"); return "A Big Present."
-    if day == 22:
-        db.add_currency(gid, uid, 1000, 100); return "+1,000 Mups and +100 Vups."
-    if day == 23:
-        db.add_gift(gid, uid, "cat_orb"); _bait_give(gid, uid, "jolly_crackers", 20); return "A Cat Orb and 20 Jolly Crackers."
-    if day == 24:
-        db.add_gift(gid, uid, "big_present"); db.add_gift(gid, uid, "snowflake", 5000); return "A Big Present and +5,000 Snowflakes."
-    orb = grant_missing_orb(gid, uid)
-    item = grant_missing_christmas_item(gid, uid)
-    db.add_currency(gid, uid, 5000, 1000); db.add_gift(gid, uid, "snowflake", 10000); _bait_give(gid, uid, "jolly_crackers", 100)
-    await add_calendar_role(member, CHRISTMAS_GIFT_ROLE_ID)
-    await apply_calendar_boost(gid, uid, "all", 0.15, 7 * 24 * 60 * 60)
-    extra = f"a {gift_name(item)}" if item else "500 Mups because the collection is complete"
-    return f"+5,000 Mups, +1,000 Vups, +10,000 Snowflakes, 100 Jolly Crackers, {gift_name(orb)}, {extra}, the Christmas Gifty role and a 15% XP/currency/luck boost for 7 days."
+    if day >= CHRISTMAS_END_DAY:
+        items.add(gid, uid, "party_cake", 3)
+        got = items.add_random(gid, uid, 15)
+        await add_calendar_role(interaction.user, CHRISTMAS_GIFT_ROLE_ID)
+        return f"3x Party Cake, {got} and the Christmas Gifty role!"
+    if day % 7 == 0:
+        items.add(gid, uid, "party_cake")
+        return f"A Party Cake and {items.add_random(gid, uid, 2)}!"
+    return items.add_random(gid, uid, 2 + day // 8) + "!"
 
 
 # ----------------------------------------------------------------------
 #  The Christmas Tree: ONE tree for the whole server
 # ----------------------------------------------------------------------
 TREE_MAX_LEVEL = 115
-SNOWFLAKES_PER_TREE_XP = 10          # /tree_donate: this many Snowflakes = 1 tree XP
 TREE_CLAIM_MIN_CONTRIB = 10          # you must help the tree this much to claim its presents
-# Gifts that unlock when the tree reaches a level (given to everyone who claims).
-TREE_MILESTONE_GIFTS = {
-    15: "mittens", 30: "frosted_candy_cane", 45: "holiday_sweater", 60: "elf_hat",
-    80: "golden_bell", 100: "north_star", 115: "maple_snowman",
-}
+TREE_MILESTONES = (15, 30, 45, 60, 80, 100, 115)    # these levels give a Party Cake
 
 def tree_xp(gid: int) -> int:
     return int(db.get_event_state(gid, "tree_xp", "0") or 0)
@@ -1936,17 +1548,6 @@ def tree_xp(gid: int) -> int:
 def tree_level(gid: int) -> int:
     return min(TREE_MAX_LEVEL, tree_xp(gid) // TREE_LEVEL_XP + 1)
 
-def tree_xp_boost(gid: int) -> float:
-    """Shown in the tree embed as +0.2% XP per level."""
-    return tree_level(gid) * 0.002
-
-def tree_fish_luck(gid: int) -> float:
-    """+0.2 luck for every 3 tree levels."""
-    return (tree_level(gid) // 3) * 0.2
-
-def tree_currency_boost(gid: int) -> float:
-    """+0.3% currency for every 5 tree levels."""
-    return (tree_level(gid) // 5) * 0.003
 
 def tree_add(gid: int, user_id: int, amount: int = 1):
     """Adds XP to the shared tree. Returns (old_level, new_level)."""
@@ -1956,14 +1557,8 @@ def tree_add(gid: int, user_id: int, amount: int = 1):
     return old_level, tree_level(gid)
 
 def tree_rewards_between(old_level: int, new_level: int):
-    tiny = present = big = 0
-    gifts = []
-    for n in range(old_level + 1, new_level + 1):
-        tiny += 1
-        if n % 5 == 0: present += 1
-        if n % 10 == 0: big += 1
-        if n in TREE_MILESTONE_GIFTS: gifts.append(TREE_MILESTONE_GIFTS[n])
-    return tiny, present, big, gifts
+    """(random items, party cakes) for the levels after old_level up to new_level."""
+    return new_level - old_level, sum(1 for n in TREE_MILESTONES if old_level < n <= new_level)
 
 def christmas_tree_embed(guild: discord.Guild) -> discord.Embed:
     gid = guild.id
@@ -1992,12 +1587,8 @@ def christmas_tree_embed(guild: discord.Guild) -> discord.Embed:
     embed.description = (
         f"*DAYS LEFT: {days_left}*\n\n```text\n{art}\n```\n"
         f"**Tree lvl:** {level}/{TREE_MAX_LEVEL}\n`{bars}` {progress}/{TREE_LEVEL_XP} XP\n\n"
-        f"Presents unlocked so far: {level} Tiny, {level // 5} Present, {level // 10} Big\n\n"
-        f"**Current Tree's Boost (for everyone):** +{level * 0.2:.1f}% XP, "
-        f"+{(level // 3) * 0.2:.1f}% fish luck, +{(level // 5) * 0.3:.1f}% currency\n\n"
-        "Talk in the event channels! Every message gives you a Snowflake and 1 XP for the tree.\n"
-        f"**/tree_donate** gives Snowflakes to the tree ({SNOWFLAKES_PER_TREE_XP} Snowflakes = 1 XP).\n"
-        f"Press **Claim tree presents** to get the gifts for new tree levels "
+        "Talk in the event channels! Every message gives 1 XP to the tree.\n"
+        f"Press **Claim tree presents** to get yummy items for new tree levels "
         f"(you need {TREE_CLAIM_MIN_CONTRIB}+ contributions)."
     )
     return embed
@@ -2007,8 +1598,8 @@ async def claim_tree(interaction: discord.Interaction):
     contrib = int(db.get_flag(gid, uid, "tree_contrib"))
     if contrib < TREE_CLAIM_MIN_CONTRIB:
         await interaction.response.send_message(
-            f"Help the tree grow first! You need {TREE_CLAIM_MIN_CONTRIB - contrib} more contribution(s) "
-            f"(messages in the event channels or /tree_donate).", ephemeral=True)
+            f"Help the tree grow first! You need {TREE_CLAIM_MIN_CONTRIB - contrib} more message(s) "
+            f"in the event channels.", ephemeral=True)
         return
     level = tree_level(gid)
     claimed = int(db.get_flag(gid, uid, "tree_claimed"))
@@ -2016,27 +1607,14 @@ async def claim_tree(interaction: discord.Interaction):
         await interaction.response.send_message(
             "You already claimed everything for the current tree level. Come back when the tree grows!", ephemeral=True)
         return
-    tiny, present, big, gifts = tree_rewards_between(claimed, level)
+    amount, cakes = tree_rewards_between(claimed, level)
     db.set_flag(gid, uid, "tree_claimed", level)
-    lines = []
-    if tiny:
-        db.add_gift(gid, uid, "tiny_present", tiny); lines.append(f"{tiny}x Tiny Present")
-    if present:
-        db.add_gift(gid, uid, "present", present); lines.append(f"{present}x Present")
-    if big:
-        db.add_gift(gid, uid, "big_present", big); lines.append(f"{big}x Big Present")
-    owned = db.get_gifts(gid, uid)
-    for gift in gifts:
-        if owned.get(gift, 0) > 0:
-            db.add_gift(gid, uid, "snowflake", 50)
-            lines.append(f"50 Snowflakes (you already have {gift_name(gift)})")
-        else:
-            db.add_gift(gid, uid, gift)
-            owned[gift] = 1
-            lines.append(f"**{gift_name(gift)}**")
+    got = items.add_random(gid, uid, amount)
+    if cakes:
+        items.add(gid, uid, "party_cake", cakes)
+        got += f", {cakes}x Party Cake"
     await interaction.response.send_message(
-        f"🎄 **Tree levels {claimed + 1}-{level} claimed!**\n" + "\n".join(f"• {x}" for x in lines)
-        + "\nOpen presents with **/presents**.", ephemeral=True)
+        f"🎄 **Tree levels {claimed + 1}-{level} claimed!**\n{got}", ephemeral=True)
 
 class TreeView(discord.ui.View):
     def __init__(self):
@@ -2061,10 +1639,6 @@ class CalendarView(discord.ui.View):
         db.set_flag(interaction.guild.id, interaction.user.id, f"calendar_claim_{day}", 1)
         reward_text = await grant_calendar_reward(interaction, day)
         await interaction.response.send_message(f"🎁 **Day {day}/{CHRISTMAS_END_DAY} claimed!**\n{reward_text}", ephemeral=True)
-        for key in ("tiny_present", "present", "big_present"):
-            if key in reward_text.lower().replace(" ", "_"):
-                await announce_present(interaction.channel, interaction.guild.id, interaction.user, key, "SillyMass calendar reward.")
-                break
 
 @tasks.loop(hours=1)
 async def christmas_calendar():
@@ -2092,39 +1666,31 @@ async def christmas_calendar():
 async def voice_tracker():
     guild = client.get_guild(GUILD_ID)
     if guild is None: return
-    global_xp = float(db.get_setting("global_xp_mult", "1.0"))
-    voice_xp = int(VOICE_XP_PER_MINUTE * global_xp)
+    voice_xp = int(VOICE_XP_PER_MINUTE * float(db.get_setting("global_xp_mult", "1.0")))
 
     for channel in guild.voice_channels + guild.stage_channels:
         if channel == guild.afk_channel: continue
-        humans = [m for m in channel.members if not m.bot]
         # only count people who can actually hear, and need at least 2 of them
         listeners = [
-            m for m in humans
-            if m.voice is not None and m.voice.channel == channel and not (m.voice.deaf or m.voice.self_deaf)
+            m for m in channel.members
+            if not m.bot and m.voice is not None and m.voice.channel == channel
+            and not (m.voice.deaf or m.voice.self_deaf)
         ]
         if len(listeners) < 2: continue
 
         for member in listeners:
-            treats = db.get_treats(guild.id, member.id)
-            has_booster = any("CERTIFIED PAWBOOSTER" in r.name.upper() for r in member.roles)
-            booster_mult = 1.5 if has_booster else 1.0
-            muffin = 1.1 if "mummy_muffin" in treats else 1.0
-            db.add_voice(guild.id, member.id, int(60 * booster_mult * muffin), treat_currency_mult(treats))
-
-            member_voice_xp = int(voice_xp * muffin)
-            if member_voice_xp > 0:
-                old_xp, new_xp = db.add_xp(guild.id, member.id, member_voice_xp)
-                old_level = level_from_xp(old_xp)[0]
-                new_level = level_from_xp(new_xp)[0]
-                if new_level > old_level:
-                    granted = await sync_level_roles(member, new_level)
-                    text = f"{member.mention} just reached **level {new_level}**!"
-                    if granted:
-                        names = ", ".join(f"**{role.name}**" for role in granted)
-                        text += f" New role unlocked: {names}"
-                    try: await channel.send(text)
-                    except (discord.Forbidden, discord.HTTPException, AttributeError): pass
+            db.add_voice(guild.id, member.id, 60)
+            if voice_xp <= 0: continue
+            old_xp, new_xp = db.add_xp(guild.id, member.id, voice_xp)
+            new_level = level_from_xp(new_xp)[0]
+            if new_level > level_from_xp(old_xp)[0]:
+                granted = await sync_level_roles(member, new_level)
+                text = f"{member.mention} just reached **level {new_level}**!"
+                if granted:
+                    names = ", ".join(f"**{role.name}**" for role in granted)
+                    text += f" New role unlocked: {names}"
+                try: await channel.send(text)
+                except (discord.Forbidden, discord.HTTPException, AttributeError): pass
 
 @voice_tracker.before_loop
 async def before_voice_tracker():
@@ -2193,50 +1759,6 @@ async def mute_checker():
 async def before_mute_checker():
     await client.wait_until_ready()
 
-@tasks.loop(hours=1)
-async def treat_weekly():
-    """Skeleton Biscuit and Maple Taffy do their thing once a week. The timer starts the first time we see the treat."""
-    guild = client.get_guild(GUILD_ID)
-    if guild is None: return
-    now = time.time()
-
-    for user_id in db.treat_owners(guild.id, "skeleton_biscuit"):
-        last = db.get_flag(guild.id, user_id, "skeleton_last")
-        if last == 0:
-            db.set_flag(guild.id, user_id, "skeleton_last", now)
-            continue
-        if now - last < WEEK_SECONDS: continue
-        db.set_flag(guild.id, user_id, "skeleton_last", now)
-        db.take_currency(guild.id, user_id, 2, 1)
-        if db.get(guild.id, user_id)["mups"] > 100 and random.random() < 0.10:
-            db.add_currency(guild.id, user_id, 10, 0)
-
-    all_items = [item for category in get_active_shop_categories().values() for item in category["items"]]
-    for user_id in db.treat_owners(guild.id, "maple_taffy"):
-        last = db.get_flag(guild.id, user_id, "taffy_last")
-        if last == 0:
-            db.set_flag(guild.id, user_id, "taffy_last", now)
-            continue
-        if now - last < WEEK_SECONDS: continue
-        db.set_flag(guild.id, user_id, "taffy_last", now)
-        member = guild.get_member(user_id)
-        if member is None or not all_items: continue
-        item = random.choice(all_items)
-        role = find_shop_role(guild, item["role"])
-        if role is None: continue
-        already = role in member.roles
-        if not already:
-            try: await member.add_roles(role, reason="Maple Taffy weekly gift")
-            except (discord.Forbidden, discord.HTTPException): continue
-        text = f"Your Maple Taffy brought you **{item['name']}**!"
-        if already: text += " You already had it, so nothing changes this week."
-        try: await member.send(embed=discord.Embed(title="Maple Taffy", description=text, colour=PINK))
-        except (discord.Forbidden, discord.HTTPException): pass
-
-@treat_weekly.before_loop
-async def before_treat_weekly():
-    await client.wait_until_ready()
-
 
 # ======================================================================
 #  Events
@@ -2272,14 +1794,14 @@ async def on_message(message: discord.Message):
     pings = len({m.id for m in message.mentions if not m.bot and m.id != member.id})
     key = (gid, member.id)
     now_f = time.time()
-    now = int(now_f)
-    treats = db.get_treats(gid, member.id)
 
-    # Christmas event: ONE shared tree for the whole server. Every real message in the
-    # event channels gives you a Snowflake and adds 1 XP to the tree.
+    # "real" message = has letters and is not a repeat: counts for the wallet and the tree
     counted = is_real_message(key, message.content)
+    if counted:
+        items.count_message(gid, member.id)
+
+    # Christmas event: ONE shared tree for the whole server
     if message.channel.id in CHRISTMAS_MESSAGE_CHANNELS and counted:
-        db.add_gift(gid, member.id, "snowflake", 1)
         old_tree_level, new_tree_level = tree_add(gid, member.id, 1)
         await refresh_christmas_tree(message.guild, force=new_tree_level > old_tree_level)
         if new_tree_level > old_tree_level:
@@ -2289,22 +1811,6 @@ async def on_message(message: discord.Message):
                     await tree_channel.send(f"🎄 The Christmas Tree reached **level {new_tree_level}**! "
                                             f"Press **Claim tree presents** on the tree to get your gifts.")
                 except (discord.Forbidden, discord.HTTPException):
-                    pass
-        if message.reference is not None and message.reference.message_id:
-            gifts = db.get_gifts(gid, member.id)
-            gift_key = next((k for k in ("big_present", "present", "tiny_present") if gifts.get(k, 0) > 0), None)
-            if gift_key:
-                try:
-                    replied = message.mentions[0] if message.mentions else None
-                    if replied is None:
-                        original = message.reference.resolved
-                        if not isinstance(original, discord.Message):
-                            original = await message.channel.fetch_message(message.reference.message_id)
-                        replied = original.author
-                    if replied and not replied.bot and db.remove_gift(gid, member.id, gift_key):
-                        db.add_gift(gid, replied.id, gift_key)
-                        await announce_present(message.channel, gid, replied, gift_key, f"{member.display_name} gave this present by replying to your message.")
-                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                     pass
 
     # --- art channel: the bot puts the first heart under every picture ---
@@ -2325,72 +1831,14 @@ async def on_message(message: discord.Message):
             f"({FLOOD_WORDS}+ words) very fast. No XP for {FLOOD_PAUSE_SECONDS // 3600} hours.",
         )
 
-    # used only for Mups (real letters, not a repeat): 'counted' was already worked out above
-
-    # --- XP: every message gives XP ---
+    # --- XP: every message gives 20-35 XP (x2 during /event_2x_xp) ---
     gain = 0
-    count_for_mups = False
-    cobweb_triggered = False
     if not paused and channel_gives_xp(message.channel):
-        history = xp_timestamps.setdefault(key, deque())
-        while history and now - history[0] > 3600:
-            history.popleft()
-        gains_last_hour = len(history)
+        gain = int(random.randint(XP_MIN, XP_MAX) * float(db.get_setting("global_xp_mult", "1.0")))
 
-        data = db.get(gid, member.id)
-        current_level = level_from_xp(data["xp"])[0]
-
-        base_gain = random.randint(XP_MIN, XP_MAX)
-        level_bonus = int(current_level * 0.5)
-        if "goober_jelly" in treats:
-            level_bonus += data["messages"] * 0.001
-
-        # Global 2x XP (/event_2x_xp) and active Christmas boosts.
-        event_mult = float(db.get_setting("global_xp_mult", "1.0"))
-        christmas_boost_end = int(db.get_flag(gid, member.id, "christmas_boost_end"))
-        if now < christmas_boost_end:
-            event_mult *= 1.0 + float(db.get_flag(gid, member.id, "christmas_xp_boost")) + float(db.get_flag(gid, member.id, "christmas_all_boost"))
-        event_mult *= 1.0 + tree_xp_boost(gid)
-
-        # Treat buffs
-        treat_xp = 1.0
-        if "candy_bear" in treats: treat_xp *= 1.02
-        if "moon_caramel" in treats and is_night(): treat_xp *= 1.05
-        if "cursed_candy_corn" in treats: treat_xp *= 0.98
-        if now_f < db.get_flag(gid, member.id, "cobweb_boost_end"): treat_xp *= 1.05
-
-        gain = int((base_gain + level_bonus) * event_mult * treat_xp)
-        gain = max(1, gain)
-
-        if "black_bombob" in treats:
-            counter = int(db.get_flag(gid, member.id, "bombob_n")) + 1
-            if counter >= 5:
-                counter = 0
-                gain = gain * 2 if random.random() < 0.5 else max(1, gain // 2)
-            db.set_flag(gid, member.id, "bombob_n", counter)
-
-        # Mups: only for real messages, and only the first gains of each hour
-        count_for_mups = counted and gains_last_hour < MUPS_ELIGIBLE_PER_HOUR
-
-        history.append(now)
-
-        # Cobweb Cotton Candy: talking a lot mutes you for a minute
-        if ("cobweb_cotton_candy" in treats and len(history) >= COBWEB_GAINS
-                and now_f >= db.get_flag(gid, member.id, "cobweb_cd")):
-            db.set_flag(gid, member.id, "cobweb_cd", now_f + 5 * 3600)
-            db.set_flag(gid, member.id, "cobweb_boost_end", now_f + 60 + 3600)
-            cobweb_triggered = True
-
-    has_booster = any("CERTIFIED PAWBOOSTER" in r.name.upper() for r in member.roles)
-    booster_mult = (1.5 if has_booster else 1.0) * treat_currency_mult(treats) * (1.0 + tree_currency_boost(gid))
-    if "frozen_coin" in db.get_gifts(gid, member.id):
-        booster_mult *= 0.0 if random.random() < 0.50 else 1.10
-
-    old_xp, new_xp, _mups = db.add_message(gid, member.id, pings, gain, counted, booster_mult, count_for_mups)
-    old_level = level_from_xp(old_xp)[0]
+    old_xp, new_xp = db.add_message(gid, member.id, pings, gain)
     new_level = level_from_xp(new_xp)[0]
-
-    if new_level > old_level:
+    if new_level > level_from_xp(old_xp)[0]:
         granted = await sync_level_roles(member, new_level)
         text = f"{member.mention} just reached **level {new_level}**!"
         if granted:
@@ -2398,28 +1846,8 @@ async def on_message(message: discord.Message):
             text += f" New role unlocked: {names}"
         await message.channel.send(text)
 
-    if cobweb_triggered:
-        try:
-            await member.timeout(datetime.timedelta(seconds=60), reason="Cobweb Cotton Candy: talked too much")
-            await message.channel.send(embed=discord.Embed(
-                title="Cobweb Cotton Candy",
-                description=f"{member.mention} talked so much that the cobwebs wrapped around them. "
-                            f"Quiet for 60 seconds, then +5% XP for an hour.",
-                colour=PINK))
-        except (discord.Forbidden, discord.HTTPException):
-            pass
-
-    # Sugar Skull: sometimes your message crumbles away
-    if ("sugar_skull" in treats and now_f >= db.get_flag(gid, member.id, "sugar_cd")
-            and random.random() < 0.10):
-        db.set_flag(gid, member.id, "sugar_cd", now_f + 5 * 3600)
-        try:
-            await message.delete()
-            await message.channel.send(embed=discord.Embed(
-                description=f"The Sugar Skull of {member.mention} crumbled and took their message with it.",
-                colour=PINK), delete_after=10)
-        except (discord.Forbidden, discord.HTTPException):
-            pass
+    if items.is_shop_request(message.content):
+        await items.send_shop_offer(message)
 
     # --- meows and chat ---
     await cat_reactions(message)
@@ -2478,8 +1906,9 @@ async def profile(interaction: discord.Interaction, member: discord.Member | Non
     )
     embed.set_thumbnail(url=target_member.display_avatar.url)
 
-    embed.add_field(name="Mups", value=fmt_num(data['mups']), inline=True)
-    embed.add_field(name="Vups", value=fmt_num(data['vups']), inline=True)
+    embed.add_field(name="HP", value=items.hp_bar(gid, target_member.id), inline=False)
+    embed.add_field(name="Messages to spend", value=f"💬 {items.wallet(gid, target_member.id):,}", inline=True)
+    embed.add_field(name="Daily streak", value=f"🔥 {int(db.get_flag(gid, target_member.id, 'daily_streak'))}", inline=True)
     embed.add_field(name="Cookies", value=f"🍪 {data['cookies_received']:,}", inline=True)
 
     embed.add_field(name="Messages sent", value=f"{data['messages']:,}", inline=True)
@@ -2555,19 +1984,6 @@ async def messagesleaderboard(interaction: discord.Interaction):
 async def voiceleaderboard(interaction: discord.Interaction):
     await interaction.response.send_message(embed=build_leaderboard_embed(interaction.guild, "voice_seconds"))
 
-@client.tree.command(name="currencyleaderboard", description="Shows the top 15 richest people by Mups")
-@app_commands.guild_only()
-async def currencyleaderboard(interaction: discord.Interaction):
-    guild = interaction.guild
-    rows = db.top_currency(guild.id, 15)
-    lines = []
-    for user_id, mups in rows:
-        member = guild.get_member(user_id)
-        if member is None: continue
-        lines.append(f"**#{len(lines) + 1}** {member.display_name} | {fmt_num(mups)} Mups")
-    embed = discord.Embed(title="Top Richest Critters (Mups)", description="\n".join(lines) if lines else "Nobody has Mups yet!", colour=PINK)
-    await interaction.response.send_message(embed=embed)
-
 
 @client.tree.command(name="likeboard", description="Shows the artists with the most art likes")
 @app_commands.guild_only()
@@ -2623,14 +2039,9 @@ async def award_cookie(interaction: discord.Interaction, user: discord.Member):
         )
         return
 
-    amount = 2 if "pumpkin_cookie" in db.get_treats(guild_id, giver.id) else 1
-    db.give_cookie(guild_id, giver.id, user.id, now, amount)
+    db.give_cookie(guild_id, giver.id, user.id, now, 1)
     schedule_reminder(guild_id, giver.id, "cookie", cooldown)
-    if amount == 1:
-        text = f"🍪 {giver.mention} gave a delicious cookie to {user.mention}! So sweet :3"
-    else:
-        text = f"🍪 {giver.mention} gave **2** delicious cookies to {user.mention} thanks to their Pumpkin Cookie! So sweet :3"
-    await interaction.response.send_message(text)
+    await interaction.response.send_message(f"🍪 {giver.mention} gave a delicious cookie to {user.mention}! So sweet :3")
 
 
 @client.tree.command(name="my_cookies", description="Check how many cookies you have and gave")
@@ -2668,56 +2079,40 @@ async def cookieboard(interaction: discord.Interaction):
 # ======================================================================
 #  Daily reward
 # ======================================================================
-def daily_reward(streak: int) -> tuple[float, float]:
-    """Streak 1: 0.5 Mups, 0.1 Vups. Mups grow by 0.01 every day, Vups by 0.01 every 2 days."""
-    mups = DAILY_BASE_MUPS + DAILY_MUPS_STEP * (streak - 1)
-    vups = DAILY_BASE_VUPS + DAILY_VUPS_STEP * ((streak - 1) // 2)
-    return mups, vups
 
 def month_key(now: float) -> int:
     moment = datetime.datetime.fromtimestamp(now, datetime.timezone.utc)
     return moment.year * 100 + moment.month
 
-def revive_limit(treats: dict) -> int:
-    """Everybody can revive a broken streak once a month, Toffee Toad owners twice."""
-    return 2 if "toffee_toad" in treats else 1
+REVIVES_PER_MONTH = 1
 
 def revives_used(guild_id: int, user_id: int, now: float) -> int:
     if int(db.get_flag(guild_id, user_id, "revive_month")) != month_key(now):
         return 0
     return max(1, int(db.get_flag(guild_id, user_id, "revive_count")))   # old saves: a revive was used, count was not stored
 
-def revives_left(guild_id: int, user_id: int, treats: dict, now: float) -> int:
-    return max(0, revive_limit(treats) - revives_used(guild_id, user_id, now))
+def revives_left(guild_id: int, user_id: int, now: float) -> int:
+    return max(0, REVIVES_PER_MONTH - revives_used(guild_id, user_id, now))
 
-def daily_timing(treats: dict, gifts: dict | None = None) -> tuple[int, int]:
-    gifts = gifts or {}
-    cooldown = 15 * 3600 if "elf_hat" in gifts else (DAILY_COOLDOWN_TRUFFLE if "witch_hat_truffle" in treats else DAILY_COOLDOWN)
-    window = DAILY_WINDOW_COCOA if "cauldron_cocoa" in treats else DAILY_WINDOW
-    return cooldown, window
 
-@client.tree.command(name="daily", description="Collect your daily Mups and Vups")
+@client.tree.command(name="daily", description="Collect a yummy item, HP and messages to spend")
 @app_commands.guild_only()
 async def daily(interaction: discord.Interaction):
     guild_id = interaction.guild.id
     member = interaction.user
     now = int(time.time())
-    treats = db.get_treats(guild_id, member.id)
-    gifts = db.get_gifts(guild_id, member.id)
-    cooldown, window = daily_timing(treats, gifts)
-
     last = int(db.get_flag(guild_id, member.id, "daily_last"))
     streak = int(db.get_flag(guild_id, member.id, "daily_streak"))
 
-    if last and now - last < cooldown:
-        remaining = cooldown - (now - last)
+    if last and now - last < DAILY_COOLDOWN:
+        remaining = DAILY_COOLDOWN - (now - last)
         hours, rest = divmod(remaining, 3600)
         embed = discord.Embed(title="Daily already collected", description=f"Come back in {hours}h {rest // 60}m.", colour=CREAM)
         await interaction.response.send_message(embed=embed, ephemeral=True)
         return
 
-    broken = bool(last) and now - last > window
-    can_revive = broken and streak > 0 and revives_left(guild_id, member.id, treats, now) > 0
+    broken = bool(last) and now - last > DAILY_WINDOW
+    can_revive = broken and streak > 0 and revives_left(guild_id, member.id, now) > 0
     if can_revive and int(db.get_flag(guild_id, member.id, "revive_warned")) != last:
         db.set_flag(guild_id, member.id, "revive_warned", last)
         embed = discord.Embed(
@@ -2730,276 +2125,48 @@ async def daily(interaction: discord.Interaction):
         return
 
     new_streak = streak + 1 if (last and not broken) else 1
-    mups, vups = daily_reward(new_streak)
-    if "frosted_candy_cane" in gifts and random.random() < 0.35:
-        mups *= 2
-        vups *= 2
-
-    has_booster = any("CERTIFIED PAWBOOSTER" in r.name.upper() for r in member.roles)
-    mult = (1.5 if has_booster else 1.0) * float(db.get_setting("global_curr_mult", "1.0")) * treat_currency_mult(treats)
-    christmas_boost_end = int(db.get_flag(guild_id, member.id, "christmas_boost_end"))
-    if now < christmas_boost_end:
-        mult *= 1.0 + float(db.get_flag(guild_id, member.id, "christmas_currency_boost")) + float(db.get_flag(guild_id, member.id, "christmas_all_boost"))
-    mult *= 1.0 + tree_currency_boost(guild_id)
-    mups, vups = round(mups * mult, 2), round(vups * mult, 2)
-
-    # XP: 1 at first, +0.5 every 2 streak days. Halves are kept and paid out as whole XP.
-    xp_exact = DAILY_BASE_XP + DAILY_XP_STEP * ((new_streak - 1) // 2)
-    total_xp = xp_exact + db.get_flag(guild_id, member.id, "xp_frac")
-    whole_xp = int(total_xp)
-    db.set_flag(guild_id, member.id, "xp_frac", round(total_xp - whole_xp, 2))
-
-    db.add_currency(guild_id, member.id, mups, vups, frozen=True)
     db.set_flag(guild_id, member.id, "daily_last", now)
     db.set_flag(guild_id, member.id, "daily_streak", new_streak)
-    schedule_reminder(guild_id, member.id, "daily", cooldown)
-    if whole_xp:
-        await give_xp(member, whole_xp)
+    schedule_reminder(guild_id, member.id, "daily", DAILY_COOLDOWN)
 
-    embed = discord.Embed(
-        title="Daily reward collected!",
-        description=f"Streak x{new_streak}\nYou gained {fmt_num(mups)} Mups and {fmt_num(vups)} Vups!\nAlso +{fmt_num(xp_exact)} XP.",
-        colour=PINK,
-    )
+    got = items.add_random(guild_id, member.id, 1)
+    items.change_hp(guild_id, member.id, DAILY_HP)
+    items.add_wallet(guild_id, member.id, DAILY_MESSAGES)
+    text = f"Streak x{new_streak} 🔥\nYou got {got}, +{DAILY_HP} HP and +{DAILY_MESSAGES} messages to spend!"
+    if new_streak % 7 == 0:
+        items.add(guild_id, member.id, "party_cake")
+        text += "\n🎂 **Streak bonus: a Party Cake!**"
+    embed = discord.Embed(title="Daily reward collected!", description=text, colour=PINK)
     embed.set_author(name=member.display_name, icon_url=member.display_avatar.url)
     await interaction.response.send_message(embed=embed)
 
-@client.tree.command(name="revive_streak", description="Bring back a broken daily streak (once a month, twice with a Toffee Toad)")
+@client.tree.command(name="revive_streak", description="Bring back a broken daily streak (once a month)")
 @app_commands.guild_only()
 async def revive_streak(interaction: discord.Interaction):
     guild_id = interaction.guild.id
     member = interaction.user
     now = int(time.time())
-    treats = db.get_treats(guild_id, member.id)
-    gifts = db.get_gifts(guild_id, member.id)
-    cooldown, window = daily_timing(treats, gifts)
     last = int(db.get_flag(guild_id, member.id, "daily_last"))
     streak = int(db.get_flag(guild_id, member.id, "daily_streak"))
-    if not last or streak <= 0 or now - last <= window:
+    if not last or streak <= 0 or now - last <= DAILY_WINDOW:
         await interaction.response.send_message(embed=discord.Embed(
             description="Your streak isn't broken, there is nothing to revive.", colour=CREAM), ephemeral=True)
         return
 
-    limit = revive_limit(treats)
     used = revives_used(guild_id, member.id, now)
-    if used >= limit:
-        extra = "" if "toffee_toad" in treats else " (with a Toffee Toad you get 2 revives a month)"
+    if used >= REVIVES_PER_MONTH:
         await interaction.response.send_message(embed=discord.Embed(
-            description=f"You already used your {limit} revive{'s' if limit != 1 else ''} this month{extra}. Try again next month!",
-            colour=CREAM), ephemeral=True)
+            description="You already used your revive this month. Try again next month!", colour=CREAM), ephemeral=True)
         return
 
     db.set_flag(guild_id, member.id, "revive_month", month_key(now))
     db.set_flag(guild_id, member.id, "revive_count", used + 1)
     # Pretend the last claim was one cooldown ago: /daily is ready and the streak continues
-    db.set_flag(guild_id, member.id, "daily_last", now - cooldown)
+    db.set_flag(guild_id, member.id, "daily_last", now - DAILY_COOLDOWN)
     schedule_reminder(guild_id, member.id, "daily", 0)   # /daily is ready right now
-    left = limit - (used + 1)
     await interaction.response.send_message(embed=discord.Embed(
         title="Streak revived!",
-        description=f"Your streak of **{streak}** is back. Use **/daily** to keep it going.\n"
-                    f"Revives left this month: {left}",
-        colour=PINK))
-
-
-# ======================================================================
-#  Christmas presents
-# ======================================================================
-PRESENT_REWARDS = {
-    "tiny_present": [("mups", 15), ("vups", 5), ("xp", 50), ("mups", 5), ("xp", 10)],
-    "present": [("mups", 25), ("vups", 15), ("xp", 120), ("mups", 10), ("xp", 60), ("xp", 45), ("mups", 75), ("xp", 20)],
-    "big_present": [("mups", 150), ("vups", 70), ("xp", 600), ("mups", 90), ("xp", 350), ("xp", 100), ("mups", 400), ("xp", 180)],
-}
-
-@client.tree.command(name="christmas_tree", description="See the Christmas Tree event progress")
-@app_commands.guild_only()
-async def christmas_tree(interaction: discord.Interaction):
-    channel = interaction.guild.get_channel(CHRISTMAS_TREE_CHANNEL_ID)
-    where = f"The tree lives in {channel.mention}!" if channel else None
-    await interaction.response.send_message(content=where, embed=christmas_tree_embed(interaction.guild),
-                                            view=TreeView(), ephemeral=True)
-
-@client.tree.command(name="open_present", description="Open a Tiny Present, Present or Big Present")
-@app_commands.describe(present="Which present to open")
-@app_commands.guild_only()
-async def open_present(interaction: discord.Interaction, present: str):
-    names = {"tiny": "tiny_present", "tiny present": "tiny_present", "present": "present", "big": "big_present", "big present": "big_present"}
-    key = names.get(present.lower().strip(), present.lower().strip().replace(" ", "_"))
-    if key not in PRESENT_REWARDS:
-        await interaction.response.send_message("Choose Tiny Present, Present, or Big Present.", ephemeral=True)
-        return
-    await open_present_for(interaction, key)
-
-@client.tree.command(name="presents", description="See and open your Christmas presents")
-@app_commands.guild_only()
-async def presents(interaction: discord.Interaction):
-    owned = db.get_gifts(interaction.guild.id, interaction.user.id)
-    view = PresentsView(interaction.user, owned)
-    lines = [f"**{gift_name(k)}** x{v}" for k, v in owned.items() if k in PRESENT_REWARDS] or ["No presents in your inventory yet."]
-    embed = discord.Embed(
-        title="Christmas Presents",
-        description="\n".join(lines[:12]) or "No presents yet.",
-        colour=CREAM,
-    )
-    embed.set_footer(text="Use /open_present to open a specific present.")
-    await interaction.response.send_message(
-        content=f"Your Christmas presents:\n{', '.join(lines[:4])}",
-        embed=embed,
-        view=view,
-        ephemeral=True,
-    )
-
-class PresentOpenButton(discord.ui.Button):
-    def __init__(self, label: str, key: str, style: discord.ButtonStyle):
-        super().__init__(label=label, style=style)
-        self.present_key = key
-
-    async def callback(self, interaction: discord.Interaction):
-        await open_present_for(interaction, self.present_key)
-
-class PresentsView(discord.ui.View):
-    def __init__(self, owner, owned: dict):
-        super().__init__(timeout=300)
-        self.owner = owner
-        self.owned = owned
-        self.build()
-
-    def build(self):
-        self.clear_items()
-        for key, label, style in (("tiny_present", "Open Tiny Present", discord.ButtonStyle.success), ("present", "Open Present", discord.ButtonStyle.primary), ("big_present", "Open Big Present", discord.ButtonStyle.danger)):
-            button = PresentOpenButton(label, key, style)
-            button.disabled = self.owned.get(key, 0) <= 0
-            self.add_item(button)
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.owner.id:
-            await interaction.response.send_message("You can only open your own presents!", ephemeral=True)
-            return False
-        return True
-
-    async def on_error(self, interaction, error):
-        await interaction.response.send_message("This present view is no longer valid, please use /presents again.", ephemeral=True)
-
-async def open_present_for(interaction: discord.Interaction, key: str):
-    if not db.remove_gift(interaction.guild.id, interaction.user.id, key):
-        if interaction.response.is_done():
-            await interaction.followup.send(f"You no longer have a {gift_name(key)}.", ephemeral=True)
-        else:
-            await interaction.response.send_message(f"You no longer have a {gift_name(key)}.", ephemeral=True)
-        return
-    kind, amount = random.choice(PRESENT_REWARDS[key])
-    if time.time() < db.get_flag(interaction.guild.id, interaction.user.id, "bell_end"):
-        amount = int(round(amount * 1.2))   # Golden Bell
-    if kind == "mups": db.add_currency(interaction.guild.id, interaction.user.id, amount, 0)
-    elif kind == "vups": db.add_currency(interaction.guild.id, interaction.user.id, 0, amount)
-    else: await give_xp(interaction.user, amount)
-    text = f"🎁 **{interaction.user.display_name}** opened a **{gift_name(key)}** and received **+{amount} {kind.upper()}**!"
-    if interaction.response.is_done():
-        await interaction.channel.send(text)
-    else:
-        await interaction.response.send_message(text)
-
-async def announce_present(message_channel, guild_id: int, user: discord.Member, key: str, source_text: str):
-    owned = db.get_gifts(guild_id, user.id)
-    view = PresentsView(user, owned)
-    embed = discord.Embed(
-        title="Christmas Present Unlocked!",
-        description=f"{user.mention}, you just got a **{gift_name(key)}**! Click below to open it, or use **/open_present**.\n\n*{source_text}*",
-        colour=CREAM,
-    )
-    embed.set_thumbnail(url=user.display_avatar.url)
-    try:
-        await message_channel.send(embed=embed, view=view)
-    except (discord.Forbidden, discord.HTTPException):
-        pass
-
-# ======================================================================
-#  Inventory (Halloween and Christmas collections)
-# ======================================================================
-def treat_grid(names: list[str]) -> str:
-    if not names: return "Nothing here"
-    return ",\n".join(", ".join(names[i:i + 3]) for i in range(0, len(names), 3))
-
-def build_buffs_embed() -> discord.Embed:
-    lines = [f"**{name}**\n*{TREAT_INFO[key]}*" for key, name in TREATS]
-    return discord.Embed(title="Treat Buffs", description="\n\n".join(lines)[:4000], colour=CREAM)
-
-def collection_embed(guild_id: int, user: discord.Member, collection: str) -> discord.Embed:
-    if collection == "christmas":
-        owned = db.get_gifts(guild_id, user.id)
-        rows = [f"{gift_name(k)} (x{v})" if v > 1 else gift_name(k) for k, v in owned.items()]
-        total = sum(owned.values())
-        maximum = len(GIFTS)
-        title = "Your Christmas 2026 Items!"
-    else:
-        owned = db.get_treats(guild_id, user.id)
-        rows = [f"{name} (x{owned[key]})" if owned[key] > 1 else name for key, name in TREATS if key in owned]
-        total = sum(owned.values())
-        maximum = len(TREATS)
-        title = "Your Halloween 2026 Items!"
-    return discord.Embed(title=title, description=f"{treat_grid(rows)}\n\n**{total}/{maximum}**", colour=CREAM)
-
-class GiftRemoveSelect(discord.ui.Select):
-    def __init__(self, view: "InventoryView"):
-        self.parent_view = view
-        owned = db.get_gifts(view.guild_id, view.user.id) if view.collection == "christmas" else db.get_treats(view.guild_id, view.user.id)
-        options = []
-        source = [(k, gift_name(k)) for k, _ in GIFTS] if view.collection == "christmas" else TREATS
-        for key, name in source:
-            if key in owned:
-                options.append(discord.SelectOption(label=name[:100], value=key, description=f"Owned: {owned[key]}"))
-        super().__init__(placeholder="Choose an item to delete...", options=options[:25], row=0)
-
-    async def callback(self, interaction: discord.Interaction):
-        key = self.values[0]
-        ok = db.remove_gift(interaction.guild.id, interaction.user.id, key) if self.parent_view.collection == "christmas" else db.remove_treat(interaction.guild.id, interaction.user.id, key)
-        self.parent_view.notice = f"Removed **{gift_name(key) if self.parent_view.collection == 'christmas' else TREAT_NAMES.get(key, key)}**." if ok else "That item is no longer in your inventory."
-        self.parent_view.build()
-        await interaction.response.edit_message(embed=self.parent_view.make_embed(), view=self.parent_view)
-
-class InventoryView(discord.ui.View):
-    def __init__(self, user: discord.Member | None = None, collection: str = "christmas"):
-        super().__init__(timeout=600)
-        self.user = user
-        self.collection = collection
-        self.guild_id = user.guild.id if user else GUILD_ID
-        self.notice = None
-        self.build()
-
-    def build(self):
-        self.clear_items()
-        self.add_item(discord.ui.Button(label="Halloween 2026", style=discord.ButtonStyle.secondary, custom_id="inventory_halloween"))
-        self.children[-1].callback = self.halloween
-        self.add_item(discord.ui.Button(label="Christmas 2026", style=discord.ButtonStyle.primary, custom_id="inventory_christmas"))
-        self.children[-1].callback = self.christmas
-        if self.user:
-            owned = db.get_gifts(self.guild_id, self.user.id) if self.collection == "christmas" else db.get_treats(self.guild_id, self.user.id)
-            if owned:
-                self.add_item(GiftRemoveSelect(self))
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if self.user is None or interaction.user.id == self.user.id:
-            return True
-        await interaction.response.send_message("This inventory belongs to someone else.", ephemeral=True)
-        return False
-
-    async def halloween(self, interaction):
-        self.collection = "halloween"; self.notice = None; self.build(); await interaction.response.edit_message(embed=self.make_embed(), view=self)
-    async def christmas(self, interaction):
-        self.collection = "christmas"; self.notice = None; self.build(); await interaction.response.edit_message(embed=self.make_embed(), view=self)
-    def make_embed(self):
-        embed = collection_embed(self.guild_id, self.user, self.collection)
-        if self.notice: embed.description = self.notice + "\n\n" + embed.description
-        return embed
-
-@client.tree.command(name="inventory", description="Check your Halloween and Christmas items")
-@app_commands.guild_only()
-async def inventory(interaction: discord.Interaction):
-    view = InventoryView(interaction.user, "christmas")
-    await interaction.response.send_message(
-        "Check your inventory items!\nYou can check all items you own\nAnd if you want, delete them!",
-        embed=view.make_embed(), view=view, ephemeral=True,
-    )
+        description=f"Your streak of **{streak}** is back. Use **/daily** to keep it going.", colour=PINK))
 
 
 # ======================================================================
@@ -3038,9 +2205,6 @@ async def mute(interaction: discord.Interaction, user: discord.Member, duration:
     if seconds is None:
         await interaction.response.send_message("Use a duration like 10d, 10h or 10m (up to 365d).", ephemeral=True)
         return
-
-    if "bat_wing_gummy" in db.get_treats(guild.id, user.id):
-        seconds = max(60, int(seconds * 0.99))   # Bat Wing Gummy: 1% shorter
 
     await interaction.response.defer()
 
@@ -3097,269 +2261,15 @@ async def unmute(interaction: discord.Interaction, user: discord.Member):
         await interaction.followup.send("That person isn't muted by me.", ephemeral=True)
 
 
-# ======================================================================
-#  Shop Command
-# ======================================================================
-SHOP_EMPTY_TEXT = "There is nothing right now! Sowwee ~w~"
-
 def find_emoji(guild: discord.Guild, name: str) -> discord.Emoji | None:
     lowered = name.lower()
     for emoji in guild.emojis:
         if emoji.name.lower() == lowered: return emoji
     return None
 
-def shop_item_text(guild: discord.Guild, item: dict) -> str:
-    emoji = find_emoji(guild, item["emoji"])
-    icon = f" {emoji}" if emoji else ""
-    return f"**@Nickname{icon} — {item['name']}!**\n{item['description']}\nPrice: {item['mups']} Mups | {item['vups']} Vups"
-
-class ShopCategorySelect(discord.ui.Select):
-    def __init__(self, shop: "ShopView"):
-        active_categories = get_active_shop_categories()
-        options = []
-        for key, category in active_categories.items():
-            flag_text = f" ({category['flag']})" if category.get("flag") else ""
-            item_count = len(category["items"])
-            item_text = f"{item_count} item{'s' if item_count != 1 else ''}"
-
-            options.append(discord.SelectOption(
-                label=category["label"],
-                value=key,
-                description=f"{flag_text} {item_text}".strip(),
-                default=(key == shop.category)
-            ))
-
-        super().__init__(placeholder="Choose a collection!", options=options, row=0)
-        self.shop = shop
-
-    async def callback(self, interaction: discord.Interaction):
-        self.shop.category = self.values[0]
-        self.shop.selected = None
-        self.shop.notice = None
-        self.shop.build()
-        await interaction.response.edit_message(embed=self.shop.make_embed(), view=self.shop)
-
-class ShopItemSelect(discord.ui.Select):
-    def __init__(self, shop: "ShopView"):
-        guild = shop.member.guild
-        options = [
-            discord.SelectOption(
-                label=item["name"], value=item["key"], description=f"{item['mups']} Mups | {item['vups']} Vups",
-                emoji=find_emoji(guild, item["emoji"]), default=(item["key"] == shop.selected)
-            ) for item in shop.items()
-        ]
-        super().__init__(placeholder="Choose what to buy!", options=options, row=1)
-        self.shop = shop
-
-    async def callback(self, interaction: discord.Interaction):
-        self.shop.selected = self.values[0]
-        self.shop.build()
-        await interaction.response.edit_message(embed=self.shop.make_embed(), view=self.shop)
-
-class ShopBuyButton(discord.ui.Button):
-    def __init__(self, shop: "ShopView"):
-        super().__init__(label="Buy", style=discord.ButtonStyle.success, row=2)
-        self.shop = shop
-
-    async def callback(self, interaction: discord.Interaction):
-        shop = self.shop
-        item = shop.selected_item()
-        if item is None:
-            await interaction.response.send_message("Pick something to buy first.", ephemeral=True)
-            return
-
-        guild = interaction.guild
-        member = interaction.user
-        role = find_shop_role(guild, item["role"])
-        if role is None:
-            # The role doesn't exist on the server yet: create it automatically
-            try:
-                role = await guild.create_role(name=item["role"], reason=f"Shop item created: {item['name']}")
-            except (discord.Forbidden, discord.HTTPException):
-                role = None
-            if role is None:
-                await interaction.response.send_message("I can't find that role right now. Please tell a mod.", ephemeral=True)
-                return
-        if role in member.roles:
-            await interaction.response.send_message("You already own this one.", ephemeral=True)
-            return
-
-        data = db.get(guild.id, member.id)
-        missing_mups = max(0, item["mups"] - data["mups"])
-        missing_vups = max(0, item["vups"] - data["vups"])
-        if missing_mups or missing_vups:
-            parts = []
-            if missing_mups: parts.append(f"{fmt_num(missing_mups)} more Mups")
-            if missing_vups: parts.append(f"{fmt_num(missing_vups)} more Vups")
-            await interaction.response.send_message(f"You need {' and '.join(parts)}.", ephemeral=True)
-            return
-
-        if not db.spend(guild.id, member.id, item["mups"], item["vups"]):
-            await interaction.response.send_message("You don't have enough for that.", ephemeral=True)
-            return
-
-        try: await member.add_roles(role, reason=f"Bought in the shop: {item['name']}")
-        except (discord.Forbidden, discord.HTTPException):
-            db.refund(guild.id, member.id, item["mups"], item["vups"])
-            await interaction.response.send_message("I can't give you that role. Please tell a mod to move my role higher.", ephemeral=True)
-            return
-
-        shop.notice = f"You bought {item['name']}!"
-        back = gumdrop_refund(guild.id, member.id, item["mups"], item["vups"])
-        if back: shop.notice += f"\n{back}"
-        shop.selected = None
-        shop.build()
-        await interaction.response.edit_message(embed=shop.make_embed(), view=shop)
-
-class ShopView(discord.ui.View):
-    def __init__(self, member: discord.Member):
-        super().__init__(timeout=600)
-        self.member = member
-        self.category: str | None = None
-        self.selected: str | None = None
-        self.notice: str | None = None
-        self.build()
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id == self.member.id: return True
-        await interaction.response.send_message("This is not your shop! Type /shop to open your own.", ephemeral=True)
-        return False
-
-    def items(self) -> list[dict]:
-        if self.category is None: return []
-        active_categories = get_active_shop_categories()
-        if self.category not in active_categories: return []
-        return active_categories[self.category]["items"]
-
-    def selected_item(self) -> dict | None:
-        for item in self.items():
-            if item["key"] == self.selected: return item
-        return None
-
-    def build(self):
-        self.clear_items()
-        self.add_item(ShopCategorySelect(self))
-        if self.items():
-            self.add_item(ShopItemSelect(self))
-            self.add_item(ShopBuyButton(self))
-
-    def make_embed(self) -> discord.Embed:
-        guild = self.member.guild
-        data = db.get(guild.id, self.member.id)
-        if self.category is None:
-            desc = "Welcome in! Pick a collection below to see what's on the shelves.\n\n✨ **NEW:** Expie Collection, just arrived!"
-            embed = discord.Embed(title="Silly Shop", description=desc, colour=CREAM)
-            embed.set_footer(text="Boosters get 1.5x Mups and Vups!")
-        else:
-            active_categories = get_active_shop_categories()
-            if self.category in active_categories:
-                category = active_categories[self.category]
-                if category["items"]: body = "\n\n".join(shop_item_text(guild, item) for item in category["items"])
-                else: body = SHOP_EMPTY_TEXT
-                text = f"{self.notice}\n\n{body}" if self.notice else body
-
-                flag_text = f" [{category['flag']}]" if category.get("flag") else ""
-                embed = discord.Embed(title=f"{category['label']}{flag_text}", description=text, colour=CREAM)
-            else:
-                embed = discord.Embed(title="Error", description="This collection is no longer available.", colour=CREAM)
-
-        embed.add_field(name="Your Mups", value=fmt_num(data['mups']), inline=True)
-        embed.add_field(name="Your Vups", value=fmt_num(data['vups']), inline=True)
-        return embed
-
-@client.tree.command(name="shop", description="Visit the shop")
-@app_commands.guild_only()
-async def shop(interaction: discord.Interaction):
-    view = ShopView(interaction.user)
-    await interaction.response.send_message(embed=view.make_embed(), view=view)
-
-
-@client.tree.command(name="shop_add", description="Add a new role to the shop (admins only)")
-@app_commands.describe(
-    name="Item name shown in the shop",
-    role="Exact role name on the server (will be created if missing)",
-    mups="Price in Mups",
-    vups="Price in Vups",
-    description="Short description shown in the shop",
-    emoji="Server emoji name for the icon (optional)",
-)
-@app_commands.default_permissions(administrator=True)
-@app_commands.guild_only()
-async def shop_add(
-    interaction: discord.Interaction,
-    name: str,
-    role: str,
-    mups: app_commands.Range[int, 0, 1000000],
-    vups: app_commands.Range[int, 0, 1000000] = 0,
-    description: str = "A shiny new role!",
-    emoji: str | None = None,
-):
-    if not is_server_admin(interaction):
-        await interaction.response.send_message("Only the server creator or admins can do this.", ephemeral=True)
-        return
-    name, role = name.strip(), role.strip()
-    if not name or not role:
-        await interaction.response.send_message("Name and role can't be empty.", ephemeral=True)
-        return
-    key = "custom_" + re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
-    if not key or key == "custom_":
-        await interaction.response.send_message("Give it a name with normal letters.", ephemeral=True)
-        return
-    if find_shop_item(key):
-        await interaction.response.send_message(f"An item with key `{key}` already exists. Pick another name.", ephemeral=True)
-        return
-    # role must not clash with a level-reward role
-    guild = interaction.guild
-    for req_level, lvl_name in LEVEL_ROLES:
-        lvl_role = find_role(guild, lvl_name)
-        if lvl_role and _norm_role(role) == _norm_role(lvl_role.name):
-            await interaction.response.send_message(
-                f"That name is too close to the level-{req_level} role **{lvl_role.name}**. Pick another name.",
-                ephemeral=True,
-            )
-            return
-    items = get_custom_shop_items()
-    items.append({
-        "key": key, "name": name[:50], "emoji": (emoji or "")[:50],
-        "role": role[:50], "description": description[:200],
-        "mups": int(mups), "vups": int(vups),
-    })
-    save_custom_shop_items(items)
-    await interaction.response.send_message(
-        f"Added **{name}** to the shop (role **{role}**, {mups} Mups | {vups} Vups). It appears in Other right away — no restart needed!",
-        ephemeral=True,
-    )
-
-
-@client.tree.command(name="shop_remove", description="Remove a custom shop item (admins only)")
-@app_commands.describe(item="Which custom item to remove")
-@app_commands.default_permissions(administrator=True)
-@app_commands.guild_only()
-async def shop_remove(interaction: discord.Interaction, item: str):
-    if not is_server_admin(interaction):
-        await interaction.response.send_message("Only the server creator or admins can do this.", ephemeral=True)
-        return
-    items = get_custom_shop_items()
-    kept = [i for i in items if i.get("key") != item]
-    if len(kept) == len(items):
-        await interaction.response.send_message("No custom item with that key. Only items added via /shop_add can be removed.", ephemeral=True)
-        return
-    save_custom_shop_items(kept)
-    await interaction.response.send_message("Removed from the shop!", ephemeral=True)
-
-
-@shop_remove.autocomplete("item")
-async def shop_remove_autocomplete(interaction: discord.Interaction, current: str):
-    choices = [
-        app_commands.Choice(name=f"{i.get('name')} ({i.get('key')})", value=i.get("key"))
-        for i in get_custom_shop_items()
-        if current.lower() in str(i.get("name", "")).lower() or current.lower() in i.get("key", "")
-    ]
-    return choices[:25]
-
 
 # ======================================================================
-#  Admin commands (Setup & Give Currency & Global Multipliers)
+#  Admin commands (setup, levels, events)
 # ======================================================================
 @client.tree.command(name="event_2x_xp", description="Toggle global 2x XP (Admins only)")
 @app_commands.default_permissions(administrator=True)
@@ -3373,22 +2283,11 @@ async def event_2x_xp(interaction: discord.Interaction):
         db.set_setting("global_xp_mult", "1.0")
         await interaction.response.send_message("🛑 **Global 2x XP has ended!**", ephemeral=False)
 
-@client.tree.command(name="event_2x_currency", description="Toggle global 2x Currency (Admins only)")
-@app_commands.default_permissions(administrator=True)
-@app_commands.guild_only()
-async def event_2x_currency(interaction: discord.Interaction):
-    current = float(db.get_setting("global_curr_mult", "1.0"))
-    if current == 1.0:
-        db.set_setting("global_curr_mult", "2.0")
-        await interaction.response.send_message("💰 **GLOBAL 2x CURRENCY IS NOW ACTIVE!**", ephemeral=False)
-    else:
-        db.set_setting("global_curr_mult", "1.0")
-        await interaction.response.send_message("🛑 **Global 2x Currency has ended!**", ephemeral=False)
 
-# /give is now a group: /give mups, /give vups, /give lvl
+# /give lvl
 give_group = app_commands.Group(
     name="give",
-    description="Give Mups, Vups or levels (admins only)",
+    description="Give levels (admins only)",
     default_permissions=discord.Permissions(administrator=True),
     guild_only=True,
 )
@@ -3396,23 +2295,6 @@ give_group = app_commands.Group(
 def is_server_admin(interaction: discord.Interaction) -> bool:
     return interaction.user.id == interaction.guild.owner_id or interaction.user.guild_permissions.administrator
 
-@give_group.command(name="mups", description="Give Mups to a user")
-@app_commands.describe(user="Who gets the Mups", amount="How many Mups")
-async def give_mups(interaction: discord.Interaction, user: discord.Member, amount: app_commands.Range[int, 1, 1000000]):
-    if not is_server_admin(interaction):
-        await interaction.response.send_message("Only the server creator or admins can do this.", ephemeral=True)
-        return
-    db.add_currency(interaction.guild.id, user.id, amount, 0)
-    await interaction.response.send_message(f"Successfully gave {amount} Mups to {user.mention}!", ephemeral=True)
-
-@give_group.command(name="vups", description="Give Vups to a user")
-@app_commands.describe(user="Who gets the Vups", amount="How many Vups")
-async def give_vups(interaction: discord.Interaction, user: discord.Member, amount: app_commands.Range[int, 1, 1000000]):
-    if not is_server_admin(interaction):
-        await interaction.response.send_message("Only the server creator or admins can do this.", ephemeral=True)
-        return
-    db.add_currency(interaction.guild.id, user.id, 0, amount)
-    await interaction.response.send_message(f"Successfully gave {amount} Vups to {user.mention}!", ephemeral=True)
 
 @give_group.command(name="lvl", description="Give levels to a user")
 @app_commands.describe(user="Who gets the levels", amount="How many levels (default 1)")
@@ -3499,6 +2381,7 @@ def in_art_channel(payload) -> bool:
 
 @client.event
 async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
+    await reactroles.on_reaction(payload, True)
     if not in_art_channel(payload) or payload.user_id == client.user.id: return
     channel = client.get_channel(payload.channel_id)
     if channel is None: return
@@ -3527,6 +2410,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
 
 @client.event
 async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
+    await reactroles.on_reaction(payload, False)
     if in_art_channel(payload) and str(payload.emoji) in ART_LIKE_EMOJIS:
         db.remove_art_like(payload.message_id, payload.user_id)
 
@@ -3542,6 +2426,7 @@ async def on_raw_reaction_clear_emoji(payload: discord.RawReactionClearEmojiEven
 
 @client.event
 async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent):
+    reactroles.forget_message(payload.message_id)
     if in_art_channel(payload):
         db.clear_art_likes(payload.message_id)
 
@@ -3664,15 +2549,6 @@ async def run_action(interaction: discord.Interaction, name: str, target: discor
         view=view, allowed_mentions=discord.AllowedMentions(users=[target])
     )
     view.message = await interaction.original_response()
-
-    # Treat buffs for pats: Spooky Lollipop (the patted person) and Chocolate Pawprint (the one who pats)
-    if name == "pat":
-        guild_id = interaction.guild.id
-        bonus = 0
-        if "spooky_lollipop" in db.get_treats(guild_id, target.id): bonus += 1
-        if "chocolate_pawprint" in db.get_treats(guild_id, giver.id): bonus += 1
-        if bonus:
-            await give_xp(target, bonus)
 
 @client.tree.command(name="hug", description="Give someone a hug")
 @app_commands.describe(user="Who do you want to hug?")
@@ -3965,1553 +2841,6 @@ async def remove_application(interaction: discord.Interaction, application: str)
     await interaction.response.send_message(f"**{name}** is now hidden from the applications message.", ephemeral=True)
 
 
-# ================= FISHINGpt1: data =================
-FISH_CHANNEL_ID = int(os.getenv("FISH_CHANNEL_ID", "1575154751723671682"))
-TRADE_MIN_LEVEL = 15
-# rarity: (weight, label, emoji)
-FISH_RARITY = {"common": (50, "Common", "🐟"), "uncommon": (28, "Uncommon", "🐠"), "rare": (14, "Rare", "💙"), "epic": (6, "Epic", "💜"), "legendary": (2, "Legendary", "🌟")}
-# Server emoji names per rarity (animated supported, found via find_emoji with fallback to unicode above).
-# New names: Normal, Seed, Mythic, Exotic, Secret, Relic, Limited, Gemstone, Divine_Secret.
-FISH_RARITY_EMOJI_NAMES = {
-    "common": "Normal",
-    "uncommon": "Seed",
-    "rare": "Mythic",
-    "epic": "Exotic",
-    "legendary": "Secret",
-    "relic": "Relic",
-    "limited": "Limited",
-    "gemstone": "Gemstone",
-    "divine": "Divine_Secret",
-    "divine_secret": "Divine_Secret",
-}
-def fish_rarity_display(guild, rar: str) -> str:
-    fallback = FISH_RARITY.get(rar, ("", rar, "🐟"))[2]
-    try:
-        name = FISH_RARITY_EMOJI_NAMES.get(rar)
-        if name and guild is not None:
-            e = find_emoji(guild, name)
-            if e is not None:
-                return str(e)
-    except Exception:
-        pass
-    return fallback
-
-def rarity_hook_text(guild, roll) -> str:
-    # Emoji flashes at the HOOK moment (when the fish is on the hook), not after catching.
-    f = roll.get("fish")
-    if f is None:
-        return ""
-    rar = f[2]
-    label = FISH_RARITY.get(rar, ("", rar, ""))[1]
-    return f"{fish_rarity_display(guild, rar)} **{label} bite!**"
-# key, name, rarity, max_kg, price, desc, night_only, weather, need_bait
-FISH_SPECIES = [
-("bubble_guppy", "Bubble Guppy", "common", 0.5, 3, "Tiny and always surprised.", 0, "", ""),
-("mud_minnow", "Mud Minnow", "common", 1.0, 4, "Lives in mud, proud of it.", 0, "", ""),
-("sockfish", "Sockfish", "common", 0.8, 5, "Smells suspicious.", 0, "", ""),
-("pebble_pup", "Pebble Pup", "common", 2.0, 6, "Basically a rock with fins.", 0, "", ""),
-("puddle_perch", "Puddle Perch", "common", 1.5, 5, "Found in the smallest puddles.", 0, "", ""),
-("grumbletad", "Grumbletad", "common", 0.6, 4, "Grumbling since birth.", 0, "", ""),
-("noodlefish", "Noodlefish", "common", 1.2, 6, "Wiggly like a noodle.", 0, "", ""),
-("dust_darter", "Dust Darter", "common", 0.9, 5, "Kicks up dust everywhere.", 0, "", ""),
-("button_bass", "Button Bass", "common", 2.5, 8, "Round and shiny like a button.", 0, "", ""),
-("squeakfin", "Squeakfin", "common", 0.7, 5, "Squeaks when you hold it.", 0, "", ""),
-("striped_biter", "Striped Biter", "uncommon", 4.0, 15, "Bites first, asks later.", 0, "", ""),
-("lantern_sardine", "Lantern Sardine", "uncommon", 3.0, 14, "Glows when embarrassed.", 0, "", ""),
-("corn_cobbler", "Corn Cobbler", "uncommon", 5.0, 18, "Loves corn bait.", 0, "", ""),
-("zippy_zander", "Zippy Zander", "uncommon", 6.0, 20, "Too fast for its own good.", 0, "", ""),
-("mossy_mullet", "Mossy Mullet", "uncommon", 5.5, 19, "Covered in cozy moss.", 0, "", ""),
-("pocket_pike", "Pocket Pike", "uncommon", 4.5, 17, "Fits in your pocket. Barely.", 0, "", ""),
-("giggle_goby", "Giggle Goby", "uncommon", 2.0, 13, "Laughs at its own jokes.", 0, "", ""),
-("copper_carp", "Copper Carp", "uncommon", 7.0, 22, "Shiny like a penny.", 0, "", ""),
-("fern_fang", "Fern Fang", "uncommon", 5.0, 18, "Hides in the ferns.", 0, "", ""),
-("dusk_dace", "Dusk Dace", "uncommon", 3.5, 16, "Only shows at sundown.", 0, "", ""),
-("paint_koi", "Paint Koi", "rare", 12.0, 45, "Each scale a different color.", 0, "", ""),
-("thunder_eel", "Thunder Eel", "rare", 20.0, 60, "Buzzes near thunder bait.", 0, "rain", ""),
-("moonlight_eel", "Moonlight Eel", "rare", 25.0, 70, "Only comes out at night.", 1, "", ""),
-("prism_perch", "Prism Perch", "rare", 10.0, 40, "Splits light into rainbows.", 0, "", ""),
-("velvet_loach", "Velvet Loach", "rare", 8.0, 38, "Soft like velvet.", 0, "", ""),
-("clockwork_cod", "Clockwork Cod", "rare", 15.0, 55, "Ticks instead of swimming.", 0, "", ""),
-("paperfish", "Paperfish", "rare", 2.0, 42, "Folds itself into shapes.", 0, "", ""),
-("ember_angler", "Ember Angler", "rare", 18.0, 65, "Its lure never goes out.", 0, "", ""),
-("frostfin", "Frostfin", "rare", 14.0, 58, "Cold to the touch.", 0, "", ""),
-("echo_bass", "Echo Bass", "rare", 22.0, 62, "You hear it twice.", 0, "", ""),
-("meme_shark", "Meme Shark", "epic", 400.0, 300, "Knows all your secrets.", 0, "", ""),
-("golden_koi", "Golden Koi", "epic", 150.0, 280, "Worth a fortune.", 0, "", ""),
-("storm_ray", "Storm Ray", "epic", 600.0, 350, "Rides the lightning.", 0, "storm", ""),
-("sleepy_starfish", "Sleepy Starfish", "epic", 50.0, 250, "Yawns all day. Night only.", 1, "", ""),
-("crystal_crab", "Crystal Crab", "epic", 80.0, 260, "Claws made of glass.", 0, "", ""),
-("opal_octopus", "Opal Octopus", "epic", 120.0, 320, "Changes color with mood.", 0, "", ""),
-("void_eel", "Void Eel", "epic", 200.0, 380, "Stares back into the abyss.", 0, "", "starlight_dust"),
-("starlight_tuna", "Starlight Tuna", "epic", 180.0, 360, "Needs starlight bait.", 0, "", "starlight_dust"),
-("cosmic_jelly", "Cosmic Jelly", "epic", 60.0, 340, "Full of tiny galaxies.", 0, "", "starlight_dust"),
-("cachalot", "Cachalot", "legendary", 9000.0, 2500, "The white whale. Needs kraken bait.", 0, "", "kraken_tentacle"),
-("kraken", "Kraken", "legendary", 17350.0, 5000, "The deep itself has arms.", 0, "", "kraken_tentacle"),
-("abyss_king", "Abyss King", "legendary", 5000.0, 3000, "Wears a crown of teeth.", 0, "", ""),
-("moby_bloom", "Moby Bloom", "legendary", 7000.0, 3200, "A whale that blooms.", 0, "", ""),
-("sunken_crownfish", "Sunken Crownfish", "legendary", 3000.0, 2800, "Lost crown of the sea.", 0, "", ""),
-("leviathan_pup", "Leviathan Pup", "legendary", 4000.0, 2900, "Just a baby. A huge baby.", 0, "", ""),
-("tide_god", "Tide God", "legendary", 11000.0, 6000, "It decides where water goes.", 0, "", ""),
-("wobblefish", "Wobblefish", "common", 1.1, 5, "Wobbles everywhere.", 0, "", ""),
-("tadpole_tom", "Tadpole Tom", "common", 0.4, 3, "Just a tadpole.", 0, "", ""),
-("slippy", "Slippy Slimefish", "common", 0.9, 5, "Too slippery.", 0, "", ""),
-("crumb_carp", "Crumb Carp", "common", 2.2, 7, "Eats leftovers.", 0, "", ""),
-("blinkfish", "Blinkfish", "common", 0.5, 4, "Blinks a lot.", 0, "", ""),
-("snicker_eel", "Snicker Eel", "uncommon", 4.2, 16, "Snickers softly.", 0, "", ""),
-("marble_minnow", "Marble Minnow", "uncommon", 3.2, 15, "Swirly colors.", 0, "", ""),
-("puff_pout", "Puff Pout", "uncommon", 5.2, 18, "Pouts when hungry.", 0, "", ""),
-("twirl_trout", "Twirl Trout", "uncommon", 6.5, 21, "Spins in circles.", 0, "", ""),
-("glow_guppy", "Glow Guppy", "uncommon", 2.5, 14, "Glows a little.", 0, "", ""),
-("mist_mackerel", "Mist Mackerel", "rare", 11.0, 44, "Hides in mist.", 0, "fog", ""),
-("dream_dory", "Dream Dory", "rare", 9.0, 41, "Sleepy swimmer.", 1, "", ""),
-("rosefin", "Rosefin", "rare", 13.0, 50, "Smells like roses.", 0, "", ""),
-("static_stingray", "Static Stingray", "rare", 17.0, 60, "Sparks fly.", 0, "storm", ""),
-("comet_chub", "Comet Chub", "rare", 16.0, 56, "Leaves a trail.", 0, "", ""),
-("kraken_baby", "Kraken Baby", "epic", 300.0, 400, "Small but grabby.", 0, "", "kraken_tentacle"),
-("moon_jelly", "Moon Jelly", "epic", 40.0, 240, "Night glow.", 1, "", ""),
-("phoenix_fish", "Phoenix Fish", "epic", 90.0, 300, "Reborn in fire.", 0, "", ""),
-("opalfin_tuna", "Opalfin Tuna", "epic", 200.0, 370, "Shiny giant.", 0, "", ""),
-("voidwhale", "Voidwhale", "epic", 500.0, 450, "Swims through nothing.", 0, "", "starlight_dust"),
-("star_eater", "Star Eater", "legendary", 6000.0, 3500, "Eats stars.", 0, "", "starlight_dust"),
-("dreadmaw", "Dreadmaw", "legendary", 8000.0, 4000, "Fear itself.", 0, "", ""),
-("neptune", "Neptune's Heir", "legendary", 9500.0, 5500, "Royal blood.", 0, "", ""),
-("ghost_whale", "Ghost Whale", "legendary", 7500.0, 4200, "Haunts ships.", 1, "", ""),
-("world_serpent", "World Serpent", "legendary", 15000.0, 8000, "Wraps the ocean.", 0, "", ""),
-(
-"coral_colossus", "Coral Colossus", "legendary", 12500.0, 6800,
-"A walking reef with a heart of living coral.", 0, "", ""),
-(
-"abyssal_warden", "Abyssal Warden", "legendary", 18500.0, 9200,
-"The lock on the deepest trench has teeth.", 0, "", "starlight_dust"),
-(
-"singing_siren", "Singing Siren", "epic", 260.0, 520,
-"Its song makes the fishing bar pulse.", 1, "", ""),
-(
-"lantern_lobster", "Lantern Lobster", "rare", 32.0, 95,
-"Carries a tiny lighthouse on its back.", 0, "fog", ""),
-(
-"clockwork_seahorse", "Clockwork Seahorse", "rare", 28.0, 90,
-"Runs on springs and bad timing.", 0, "", "magnetb"),
-(
-"rainbow_manta", "Rainbow Manta", "epic", 420.0, 620,
-"Leaves a seven-colour wake.", 0, "rain", ""),
-(
-"comet_frogfish", "Comet Frogfish", "uncommon", 8.0, 32,
-"Falls upward when startled.", 0, "storm", ""),
-]
-# ---------- Christmas fish (only with the JollyJaw Rod or Jolly Crackers bait) ----------
-XMAS_FISH_SPECIES = [
-("tinsel_tetra", "Tinsel Tetra", "common", 0.6, 6, "Glitters like a tree decoration.", 0, "", ""),
-("cocoa_catfish", "Cocoa Catfish", "common", 2.0, 8, "Smells like hot chocolate.", 0, "", ""),
-("snowflake_smelt", "Snowflake Smelt", "uncommon", 3.5, 20, "No two are alike.", 0, "", ""),
-("gingerbread_gar", "Gingerbread Gar", "uncommon", 6.0, 26, "Crunchy on the outside.", 0, "", ""),
-("candy_cane_carp", "Candy Cane Carp", "uncommon", 5.0, 24, "Striped red and white.", 0, "", ""),
-("mistletoe_eel", "Mistletoe Eel", "rare", 18.0, 70, "Everybody avoids standing under it.", 0, "", ""),
-("sleigh_ray", "Sleigh Ray", "rare", 45.0, 95, "Glides like a sleigh on ice.", 0, "", ""),
-("reindeer_pike", "Reindeer Pike", "epic", 140.0, 330, "Has tiny antlers.", 0, "", ""),
-("aurora_koi", "Aurora Koi", "epic", 260.0, 420, "Shimmers like the northern lights. Night only.", 1, "", ""),
-("frost_leviathan", "Frost Leviathan", "legendary", 8500.0, 4500, "The ice cracks when it surfaces.", 0, "", ""),
-("santa_whale", "Santa Whale", "legendary", 8900.0, 7000, "Delivers presents to the deep.", 0, "", ""),
-]
-CHRISTMAS_FISH_KEYS = {f[0] for f in XMAS_FISH_SPECIES}
-FISH_SPECIES += XMAS_FISH_SPECIES
-FISH_BY_KEY = {f[0]: f for f in FISH_SPECIES}
-# Lower sell prices: scale by rarity (cheaper economy).
-_FISH_PRICE_SCALE = {"common": 0.5, "uncommon": 0.5, "rare": 0.4, "epic": 0.3, "legendary": 0.2}
-_FISH_ITEMS_SCALE = 0.5
-def _scaled_fish_price(f):
-    return max(1, int(round(f[4] * _FISH_PRICE_SCALE.get(f[2], 0.5))))
-def fish_sell_price(fish_key):
-    f = FISH_BY_KEY.get(fish_key)
-    if not f: return 0
-    _, specials = merchant_specials()
-    for k, _, base, buffed, pct in specials:
-        if k == fish_key:
-            return int(round(_scaled_fish_price(f) * (1 + pct / 100)))
-    return _scaled_fish_price(f)
-def item_sell_price(item_key):
-    it = ITEM_BY_KEY.get(item_key)
-    if not it: return 0
-    return max(1, int(round(it[3] * _FISH_ITEMS_SCALE)))
-# key, name, maxkg, price, res, luck, lure, special
-FISH_RODS = [
-("stick", "Stick Rod", 5, 5, 0, 0, 0, ""),
-("bamboo", "Bamboo Rod", 45, 180, 4, 10, 0, ""),
-("carbon", "Carbon Rod", 1200, 475, 5, 0, 5, ""),
-("clover", "Lucky Clover Rod", 800, 825, 2, 35, 10, ""),
-("magnet", "Magnet Rod", 1500, 1250, -5, 45, 15, "item65"),
-("fortune", "Fortune Rod", 1900, 1850, 5, 100, 35, ""),
-("tidebreaker", "Tidebreaker Rod", 5700, 3450, 20, 65, 20, "item65"),
-("stormchaser", "Stormchaser Rod", 7200, 4700, 15, 80, 30, ""),
-("moonlight", "Moonlight Rod", 8200, 7000, 10, 75, 15, "night35"),
-("tornado", "Tornado Rod", 6500, 11450, -20, -20, 70, "instant15"),
-("tidal", "Tidal Rod", 11000, 16500, 15, 170, 85, ""),
-("abyssal", "Abyssal Rod", 17350, 24200, 35, 125, 5, "abyssal25"),
- ("glasswave", "Glasswave Rod", 2400, 3600, 18, 70, 25, "steady"),
- ("deepcaller", "Deepcaller Rod", 9000, 9800, 28, 95, 30, "boss25"),
- ("coralbranch", "Coralbranch Rod", 13000, 14800, 22, 115, 40, "rareweight"),
- ("eclipse", "Eclipse Rod", 16000, 21000, 30, 145, 45, "nightboss"),
- ("worldroot", "Worldroot Rod", 22000, 32000, 40, 170, 55, "relic"),
-("jollyjaw", "JollyJaw Rod", 9000, 0, 25, 140, 50, "jolly"),
-]
-ROD_BY_KEY = {r[0]: r for r in FISH_RODS}
-# key, name, price(0=unbuyable/-1=catch only), lure, luck, res, kg, uses, special
-FISH_BAITS = [
-("seaweed", "Seaweed", -1, -5, 2, 2, 0.06, 10, ""),
-("bread", "Bread Crumbs", 3, 4, -10, 0, 0.01, 10, ""),
-("loaf", "Loaf Crackers", 15, 2, -5, 3, 0.02, 10, ""),
-("worm", "Default Worm", 40, 5, 2, 2, 0.01, 10, ""),
-("corn", "Corn Kernel", 35, 10, 0, 5, 0.4, 10, ""),
-("beetle", "Beetle", 25, 2, 1, 2, 0.01, 10, ""),
-("sugar", "Sugar Cube", 50, 14, 6, -4, 0.03, 10, ""),
-("shrimp", "Shrimp", 125, 8, 15, 1, 0.04, 10, ""),
-("thunder", "Thunder Beetle", 200, 15, 20, 10, 0.01, 10, ""),
-("magnetb", "Magnet", 750, 70, -90, 40, 2.0, 10, ""),
-("frog", "Frog", -1, 15, 25, 10, 0.5, 5, ""),
-("goo", "Radioactive Goo", 925, 60, 55, 5, 0.2, 10, "radioactive"),
-("starlight_dust", "Starlight Dust", 2150, 85, 70, 0, 0.05, 5, "starlight"),
-("kraken_tentacle", "Kraken Tentacle Bit", 6000, 20, 210, 30, 15.0, 5, "cachalot"),
-("jolly_crackers", "Jolly Crackers", 0, 35, 40, 15, 0.05, 10, "christmas"),
-]
-BAIT_BY_KEY = {b[0]: b for b in FISH_BAITS}
-# key, name, kind(trash/item/chest), price, kg
-FISH_ITEMS = [
-("seaweed_i", "Seaweed", "trash", 2, 0.001),
-("old_boot", "Old Boot", "trash", 5, 0.01),
-("rusty_can", "Rusty Tin Can", "trash", 8, 0.01),
-("bottle", "Message in a Bottle", "trash", 35, 0.05),
-("chair", "Chair", "item", 25, 1.0),
-("pan", "Pan", "item", 15, 0.1),
-("wheel", "Wheel", "item", 60, 16.0),
-("big_wheel", "Big Wheel", "item", 170, 45.0),
-("wooden_crate", "Wooden Crate", "chest", 85, 60.0),
-("bait_box", "Bait Box", "chest", 125, 4.0),
-("treasure_chest", "Treasure Chest", "chest", 600, 150.0),
-("sea_chest", "Sea Treasure Chest", "chest", 950, 235.0),
-("golden_chest", "Golden Treasure Chest", "chest", 1600, 500.0),
-]
-ITEM_BY_KEY = {x[0]: x for x in FISH_ITEMS}
-# ================= FISHINGpt3: engine =================
-def merchant_specials(day=None):
-    d = int((day if day is not None else time.time()) // 86400)
-    r = random.Random(10_000 + d)
-    picks = r.sample(FISH_SPECIES, 3)
-    out = []
-    for f in picks:
-        pct = r.randint(2, 10)
-        base = _scaled_fish_price(f)
-        out.append((f[0], f[1], base, int(round(base * (1 + pct / 100))), pct))
-    return d, out
-
-def merchant_price_mult(gid, fish_key, day=None):
-    d, specials = merchant_specials(day)
-    for k, _, _, buffed, pct in specials:
-        if k == fish_key:
-            return d, buffed, pct
-    return d, None, 0
-def fish_weather(now=None):
-    h = int((now or time.time()) // 3600)
-    r = random.Random(h // 1)
-    roll = r.random() * 100
-    if roll < 55: return "clear"
-    if roll < 75: return "rain"
-    if roll < 88: return "fog"
-    return "storm"
-WEATHER_EMOJI = {"clear": "☀️", "rain": "🌧️", "fog": "🌫️", "storm": "⛈️"}
-def is_night():
-    h = (datetime.datetime.now(datetime.timezone.utc).hour + NIGHT_UTC_OFFSET) % 24
-    return h >= 22 or h < 6
-def fish_equipped(gid, uid):
-    rod = db.get_flag(gid, uid, "fish_rod") or "stick"
-    bk = db.get_flag(gid, uid, "fish_bait") or ""
-    try: rod = FISH_RODS[int(rod)][0]
-    except (ValueError, IndexError): pass
-    if isinstance(rod, float) and rod.is_integer(): rod = FISH_RODS[int(rod)][0]
-    return (rod if rod in ROD_BY_KEY else "stick", bk if bk in BAIT_BY_KEY else "")
-def fish_stats_total(gid, uid):
-    # Lifetime stats (survive selling) — fall back to bag contents for old saves.
-    try:
-        row = db.conn.execute("SELECT COALESCE(SUM(total),0),COALESCE(MAX(best_kg),0) FROM fish_lifetime WHERE guild_id=? AND user_id=?", (gid, uid)).fetchone()
-        if row and row[0]:
-            return row[0], row[1]
-    except Exception:
-        pass
-    row = db.conn.execute("SELECT COALESCE(SUM(count),0),COALESCE(MAX(best_kg),0) FROM fish_caught WHERE guild_id=? AND user_id=?", (gid, uid)).fetchone()
-    return row[0], row[1]
-def fish_rarest(gid, uid):
-    order = {"common": 0, "uncommon": 1, "rare": 2, "epic": 3, "legendary": 4}
-    rows = db.conn.execute("SELECT fish_key,count FROM fish_caught WHERE guild_id=? AND user_id=? AND count>0", (gid, uid)).fetchall()
-    try:
-        rows = rows + [(r[0], r[1]) for r in db.conn.execute("SELECT fish_key,total FROM fish_lifetime WHERE guild_id=? AND user_id=? AND total>0", (gid, uid)).fetchall()]
-    except Exception:
-        pass
-    best, bs = None, -1
-    for k, _ in rows:
-        f = FISH_BY_KEY.get(k)
-        if f and order[f[2]] > bs: best, bs = f[1], order[f[2]]
-    return best or "—"
-def fish_roll(gid, uid):
-    rod_key, bait_key = fish_equipped(gid, uid)
-    rod = ROD_BY_KEY[rod_key]
-    _, _, rmax, _, res, luck, lure, spec = rod
-    blure, bluck, bres, bspec = 0, 0, 0, ""
-    if bait_key:
-        b = BAIT_BY_KEY[bait_key]
-        blure, bluck, bres, bspec = b[3], b[4], b[5], b[8]
-    w = fish_weather()
-    luck_tot = luck + bluck + (35 if spec == "night35" and is_night() else 0)
-    if spec == "steady":
-        bres += 35
-    if spec == "rareweight":
-        luck_tot += 25
-    if spec == "relic":
-        luck_tot += 40
-    if w == "rain": luck_tot += 15
-    if w == "storm": luck_tot += 30
-    # --- Christmas event ---
-    xgifts = db.get_gifts(gid, uid)
-    if "holiday_sweater" in xgifts: luck_tot += 15
-    if time.time() < db.get_flag(gid, uid, "bell_end"): luck_tot += 20
-    luck_tot += tree_fish_luck(gid)
-    if time.time() < db.get_flag(gid, uid, "christmas_boost_end"):
-        luck_tot += db.get_flag(gid, uid, "christmas_all_boost") * 100
-    if spec == "jolly" and "north_star" in xgifts: luck_tot += 40
-    xmas_open = (spec == "jolly") or (bait_key == "jolly_crackers")
-    xmas_mult = 1.0
-    if spec == "jolly": xmas_mult *= 3.0
-    if bait_key == "jolly_crackers": xmas_mult *= 2.0
-    if "mittens" in xgifts: xmas_mult *= 1.5
-    if spec == "jolly" and "north_star" in xgifts: xmas_mult *= 1.25
-    pool = []
-    for f in FISH_SPECIES:
-        key, name, rar, mx, price, desc, night, fw, need = f
-        if night and not is_night(): continue
-        if fw and fw != w and not (fw == "rain" and w == "storm"): continue
-        if need and bait_key != need: continue
-        is_xmas = key in CHRISTMAS_FISH_KEYS
-        if is_xmas and not xmas_open: continue
-        if mx > rmax: continue
-        base = FISH_RARITY[rar][0]
-        mult = max(0.05, 1 + luck_tot / 100)
-        ww = base * mult if rar in ("rare", "epic", "legendary") else base
-        if spec == "rareweight" and rar in ("rare", "epic", "legendary"):
-            ww *= 1.35 if rar == "rare" else 1.15
-        if spec == "relic" and rar == "legendary":
-            ww *= 1.5
-        if rar == "common": ww = base * max(0.3, 1 - luck_tot / 300)
-        if is_xmas: ww *= xmas_mult
-        if spec == "nightboss" and is_night() and key in BOSS_KEYS: ww *= 2
-        pool.append((f, ww))
-    if not pool: pool = [(FISH_BY_KEY["bubble_guppy"], 1)]
-    tot = sum(p[1] for p in pool)
-    x = random.random() * tot
-    chosen = pool[0][0]
-    for f, ww in pool:
-        x -= ww
-        if x <= 0:
-            chosen = f
-            break
-    # An admin may reserve one boss for the next fisher on this server.
-    # It is consumed here, at cast creation, so deleting a fishing message
-    # cannot let the reservation be reused.
-    forced_row = db.conn.execute("SELECT next_boss FROM fishing_server_settings WHERE guild_id=?", (gid,)).fetchone()
-    forced_key = forced_row[0] if forced_row else ""
-    if forced_key:
-        forced = FISH_BY_KEY.get(forced_key)
-        if forced and forced[0] in BOSS_KEYS:
-            chosen = forced
-        db.conn.execute("UPDATE fishing_server_settings SET next_boss='' WHERE guild_id=?", (gid,))
-        db.conn.commit()
-    key, name, rar, mx, price, desc, night, fw, need = chosen
-    lo = max(0.01, mx * 0.15)
-    kg = round(random.uniform(lo, mx), 2)
-    if kg > rmax: kg = rmax
-    shiny = random.random() < 0.01
-    mut = ""
-    if spec == "abyssal25" and random.random() < 0.25: mut = "Abyssal"
-    elif bspec == "radioactive" and random.random() < 0.25: mut = "Radioactive"
-    if mut: price = int(price * 3)
-    if shiny: price = int(price * 10)
-    item_drop = None
-    if "item65" in spec and random.random() < 0.65:
-        item_drop = random.choice(["wooden_crate", "bait_box", "old_boot", "rusty_can", "bottle", "chair", "pan", "wheel"])
-    instant = "instant15" in spec and random.random() < 0.15
-    if spec == "boss25" and chosen[0] in BOSS_KEYS and random.random() < 0.25:
-        instant = True
-    trash_drop = None
-    # EITHER fish OR item, never both: if an item dropped, no fish this time
-    got_item_instead = False
-    if item_drop and not instant:
-        got_item_instead = True
-    elif random.random() < 0.05 and not instant and not item_drop:
-        trash_drop = random.choice(["seaweed_i", "old_boot", "rusty_can", "bottle"])
-        got_item_instead = True
-    return {"fish": None if got_item_instead else chosen, "kg": 0 if got_item_instead else kg, "shiny": False if got_item_instead else shiny, "mut": "" if got_item_instead else mut, "item": item_drop, "trash": trash_drop, "instant": instant, "res": res + bres, "lure": lure + blure, "rod": rod, "rod_special": spec, "bait": bait_key, "weather": w, "night": int(is_night()), "price": price}
-
-def fish_size(fish, kg):
-    if not fish or kg <= 0:
-        return "Item"
-    ratio = kg / max(0.01, fish[3])
-    if ratio < 0.25: return "Tiny"
-    if ratio < 0.50: return "Small"
-    if ratio < 0.75: return "Medium"
-    if ratio < 0.92: return "Large"
-    return "Massive"
-
-# ================= FISHING QUESTS =================
-FISHING_QUESTS = [
-    {"key": "laundry_day", "title": "Laundry Day at the Pond", "stars": 1,
-     "description": "Something smells funky near the shallows, and it is not the mud.",
-     "requirements": [("common", "Catch 5 Common fish", 5), ("fish:sockfish", "Sockfish", 1), ("fish:mud_minnow", "Mud Minnow", 1)],
-     "reward": (50, 10, [])},
-    {"key": "giggles_shallows", "title": "Giggles in the Shallows", "stars": 2,
-     "description": "The local pond has way too much attitude. Reel in the rowdiest bunch.",
-     "requirements": [("fish:grumbletad", "Grumbletad", 1), ("fish:giggle_goby", "Giggle Goby", 1), ("fish:snicker_eel", "Snicker Eel", 1), ("fish:puff_pout", "Puff Pout", 1)],
-     "reward": (150, 25, [])},
-    {"key": "bad_weather", "title": "Bad Weather, Good Catch", "stars": 3,
-     "description": "Real anglers do not pack up when the forecast turns nasty.",
-     "requirements": [("weather:mist_mackerel:fog", "Mist Mackerel during fog", 1), ("weather:thunder_eel:rain", "Thunder Eel during rain", 1), ("weather:static_stingray:storm", "Static Stingray during storm", 1)],
-     "reward": (500, 100, [("starlight_dust", 3)])},
-    {"key": "creatures_night", "title": "Creatures of the Night", "stars": 4,
-     "description": "When the sun goes down, the strange creatures wake up.",
-     "requirements": [("night:moonlight_eel", "Moonlight Eel at night", 1), ("night:sleepy_starfish", "Sleepy Starfish at night", 1), ("night:moon_jelly", "Moon Jelly at night", 1), ("fish:void_eel", "Void Eel", 1)],
-     "reward": (2000, 250, [("kraken_tentacle", 2)])},
-    {"key": "royal_abyss", "title": "Royal Court of the Abyss", "stars": 5,
-     "description": "Only a master angler can pull royalty from the deep.",
-     "requirements": [("fish:sunken_crownfish", "Sunken Crownfish", 1), ("fish:abyss_king", "Abyss King", 1), ("fish:neptune", "Neptune's Heir", 1), ("fish:kraken", "Kraken", 1)],
-     "reward": (5000, 1000, [])},
-]
-FISHING_QUEST_BY_KEY = {q["key"]: q for q in FISHING_QUESTS}
-WEEKLY_QUESTS = [
-    ("heavy_catch", "Heavy Catch", "Catch one fish weighing at least 500 kg.", (750, 100, [])),
-    ("deep_sea_haul", "Deep Sea Haul", "Catch 3 fish with a combined weight of at least 2,000 kg.", (1500, 200, [("kraken_tentacle", 1)])),
-    ("legendary_weight", "Legendary Weight", "Catch a Legendary fish weighing at least 5,000 kg.", (3000, 400, [])),
-    ("weather_watcher", "Weather Watcher", "Catch fish during rain, fog, and storm.", (800, 125, [("thunder", 2)])),
-    ("rare_collection", "Rare Collection", "Catch 5 different Rare or better fish.", (1200, 175, [("starlight_dust", 1)])),
-    ("chest_hunter", "Chest Hunter", "Find 3 fishing chests.", (900, 100, [("worm", 5)])),
-    ("night_fisher", "Night Fisher", "Catch 5 fish while it is nighttime.", (1000, 150, [("starlight_dust", 1)])),
-    ("shiny_search", "Shiny Search", "Catch one Shiny fish.", (2500, 300, [])),
-    ("abyssal_challenge", "Abyssal Challenge", "Catch a fish weighing at least 8,000 kg or any Legendary fish.", (4000, 500, [])),
-    ("jolly_catch", "Jolly Catch", "Catch 5 Christmas fish this week.", (1500, 150, [("jolly_crackers", 5)])),
-]
-WEEKLY_BY_KEY = {q[0]: q for q in WEEKLY_QUESTS}
-
-def _quest_count(gid, uid, requirement):
-    rows = db.conn.execute("SELECT fish_key,kg,weather,is_night,shiny,mutation FROM fish_catch_events WHERE guild_id=? AND user_id=?", (gid, uid)).fetchall()
-    kind = requirement.split(":")
-    if kind[0] == "common": return min(sum(1 for r in rows if FISH_BY_KEY.get(r[0], (None, None, ""))[2] == "common"), 5)
-    return sum(1 for r in rows if r[0] == kind[1] and ((kind[0] == "weather" and r[2] == kind[2]) or (kind[0] == "night" and r[3]) or kind[0] == "fish"))
-
-def _quest_progress(gid, uid, q):
-    return [_quest_count(gid, uid, req[0]) for req in q["requirements"]]
-
-def _quest_complete(gid, uid, q):
-    return all(value >= req[2] for value, req in zip(_quest_progress(gid, uid, q), q["requirements"]))
-
-def _grant_fishing_reward(gid, uid, reward):
-    mups, vups, items = reward
-    db.add_currency(gid, uid, mups, vups)
-    for item_key, amount in items:
-        if item_key in BAIT_BY_KEY:
-            _bait_give(gid, uid, item_key, amount)
-        else:
-            db.fitem_add(gid, uid, item_key, amount)
-
-def _active_quest(gid, uid):
-    row = db.conn.execute("SELECT quest_key,status FROM fishing_quests WHERE guild_id=? AND user_id=?", (gid, uid)).fetchone()
-    return FISHING_QUEST_BY_KEY.get(row[0]) if row and row[1] == "active" else None
-
-def _start_next_quest(gid, uid):
-    done = {r[0] for r in db.conn.execute("SELECT quest_key FROM fishing_quest_history WHERE guild_id=? AND user_id=?", (gid, uid)).fetchall()}
-    q = next((q for q in FISHING_QUESTS if q["key"] not in done), None)
-    if q:
-        db.conn.execute("INSERT OR REPLACE INTO fishing_quests (guild_id,user_id,quest_key,status,started_at,completed_at) VALUES (?,?,?,'active',?,0)", (gid, uid, q["key"], int(time.time())))
-        db.conn.commit()
-    return q
-
-def _weekly_for(gid, uid):
-    week = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-W%W")
-    row = db.conn.execute("SELECT quest_key,claimed FROM fishing_weekly WHERE guild_id=? AND user_id=? AND week_key=?", (gid, uid, week)).fetchone()
-    if row: return week, WEEKLY_BY_KEY[row[0]], bool(row[1])
-    seed = sum(ord(c) for c in f"{gid}:{uid}:{week}")
-    q = WEEKLY_QUESTS[seed % len(WEEKLY_QUESTS)]
-    db.conn.execute("INSERT INTO fishing_weekly (guild_id,user_id,week_key,quest_key,claimed) VALUES (?,?,?,?,0)", (gid, uid, week, q[0]))
-    db.conn.commit()
-    return week, q, False
-
-def _weekly_progress(gid, uid, q):
-    week_start = int((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=datetime.datetime.now(datetime.timezone.utc).weekday())).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-    rows = db.conn.execute("SELECT fish_key,kg,weather,is_night,shiny FROM fish_catch_events WHERE guild_id=? AND user_id=? AND caught_at>=?", (gid, uid, week_start)).fetchall()
-    key = q[0]
-    if key == "heavy_catch": return min(max((r[1] for r in rows), default=0), 500), 500
-    if key == "deep_sea_haul": return min(sum(r[1] for r in rows), 2000), 2000
-    if key == "legendary_weight": return min(max((r[1] for r in rows if FISH_BY_KEY.get(r[0], (0,0,""))[2] == "legendary"), default=0), 5000), 5000
-    if key == "weather_watcher": return len({r[2] for r in rows if r[2] in ("rain", "fog", "storm")}), 3
-    if key == "rare_collection": return len({r[0] for r in rows if FISH_BY_KEY.get(r[0], (0,0,""))[2] in ("rare", "epic", "legendary")}), 5
-    if key == "night_fisher": return sum(1 for r in rows if r[3]), 5
-    if key == "shiny_search": return min(sum(1 for r in rows if r[4]), 1), 1
-    if key == "abyssal_challenge": return min(sum(1 for r in rows if r[1] >= 8000 or FISH_BY_KEY.get(r[0], (0,0,""))[2] == "legendary"), 1), 1
-    if key == "jolly_catch": return min(sum(1 for r in rows if r[0] in CHRISTMAS_FISH_KEYS), 5), 5
-    if key == "chest_hunter":
-        chest_keys = {x[0] for x in FISH_ITEMS if x[2] == "chest"}
-        count = db.conn.execute("SELECT COUNT(*) FROM fishing_item_events WHERE guild_id=? AND user_id=? AND caught_at>=? AND item_key IN (%s)" % ",".join("?" * len(chest_keys)), (gid, uid, week_start, *chest_keys)).fetchone()[0]
-        return min(count, 3), 3
-    return 0, 3
-
-def _complete_ready_quests(gid, uid):
-    notices = []
-    current = _active_quest(gid, uid)
-    if current and _quest_complete(gid, uid, current):
-        _grant_fishing_reward(gid, uid, current["reward"])
-        db.conn.execute("UPDATE fishing_quests SET status='completed',completed_at=? WHERE guild_id=? AND user_id=?", (int(time.time()), gid, uid))
-        db.conn.execute("INSERT OR IGNORE INTO fishing_quest_history (guild_id,user_id,quest_key,completed_at) VALUES (?,?,?,?)", (gid, uid, current["key"], int(time.time())))
-        notices.append(f"\n🎉 Quest complete: **{current['title']}**")
-    week, weekly, claimed = _weekly_for(gid, uid)
-    weekly_value, weekly_goal = _weekly_progress(gid, uid, weekly)
-    weekly_done = weekly_value >= weekly_goal
-    if weekly[0] == "deep_sea_haul":
-        week_start = int((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=datetime.datetime.now(datetime.timezone.utc).weekday())).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-        weekly_done = db.conn.execute("SELECT COUNT(*) FROM fish_catch_events WHERE guild_id=? AND user_id=? AND caught_at>=?", (gid, uid, week_start)).fetchone()[0] >= 3 and weekly_done
-    if weekly_done and not claimed:
-        _grant_fishing_reward(gid, uid, weekly[3])
-        db.conn.execute("UPDATE fishing_weekly SET claimed=1 WHERE guild_id=? AND user_id=? AND week_key=?", (gid, uid, week))
-        notices.append(f"\n📅 Weekly quest complete: **{weekly[1]}**")
-    db.conn.commit()
-    return notices
-
-@client.tree.command(name="quest", description="View your active fishing quest")
-@app_commands.guild_only()
-async def quest(interaction: discord.Interaction):
-    gid, uid = interaction.guild.id, interaction.user.id
-    q = _active_quest(gid, uid)
-    if not q:
-        history_count = db.conn.execute("SELECT COUNT(*) FROM fishing_quest_history WHERE guild_id=? AND user_id=?", (gid, uid)).fetchone()[0]
-        message = "You have completed every fishing quest." if history_count >= len(FISHING_QUESTS) else "You do not have an active fishing quest. Find and open a Message in a Bottle to begin."
-        await interaction.response.send_message(message, ephemeral=True)
-        return
-    progress = _quest_progress(gid, uid, q)
-    stars = "★" * q["stars"] + "☆" * (5 - q["stars"])
-    lines = [f"{'✅' if value >= req[2] else '⬜'} {req[1]}: {min(value, req[2])}/{req[2]}" for value, req in zip(progress, q["requirements"])]
-    m, v, items = q["reward"]
-    reward = f"{m:,} Mups\n{v:,} Vups"
-    if items:
-        reward += "\n" + ", ".join(f"{n}x {BAIT_BY_KEY.get(k, ITEM_BY_KEY.get(k, ('', k)))[1]}" for k, n in items)
-    e = discord.Embed(title=f"📜 {q['title']} {stars}", description=f"{q['description']}\n\n" + "\n".join(lines), colour=PINK)
-    e.add_field(name="Reward", value=reward, inline=False)
-    await interaction.response.send_message(embed=e, ephemeral=True)
-
-@client.tree.command(name="weeklyquest", description="View your weekly fishing quest")
-@app_commands.guild_only()
-async def weeklyquest(interaction: discord.Interaction):
-    gid, uid = interaction.guild.id, interaction.user.id
-    _, q, claimed = _weekly_for(gid, uid)
-    value, goal = _weekly_progress(gid, uid, q)
-    lines = [f"{'✅' if value >= goal else '⬜'} Progress: {value:g}/{goal:g}"]
-    m, v, items = q[3]
-    reward = f"{m:,} Mups\n{v:,} Vups"
-    if items:
-        reward += "\n" + ", ".join(f"{n}x {BAIT_BY_KEY.get(k, ITEM_BY_KEY.get(k, ('', k)))[1]}" for k, n in items)
-    e = discord.Embed(title=f"📅 Weekly Quest: {q[1]}", description=q[2] + "\n\n" + "\n".join(lines), colour=CREAM)
-    e.add_field(name="Reward", value=reward, inline=False)
-    if claimed:
-        e.set_footer(text="Completed this week")
-    await interaction.response.send_message(embed=e, ephemeral=True)
-# ================= FISHINGpt4: QTE view =================
-# Bite wait: cast -> wait 7-18s scaled by Lure -> BITE button (5s, fixed) -> QTE minigame.
-BITE_BASE_MIN = 7.0
-BITE_BASE_MAX = 18.0
-BITE_WINDOW = 5  # seconds to press Reel in; nothing affects it
-active_casts: dict[tuple[int, int], bool] = {}
-
-def bite_wait_seconds(lure: float) -> float:
-    base = random.uniform(BITE_BASE_MIN, BITE_BASE_MAX)
-    return max(3.0, base / (1 + lure / 100))
-
-class BiteView(discord.ui.View):
-    def __init__(self, member, roll, guild=None):
-        super().__init__(timeout=BITE_WINDOW)
-        self.member = member; self.roll = roll; self.guild = guild
-        self.done = False; self.msg = None
-    async def interaction_check(self, interaction):
-        if interaction.user.id != self.member.id:
-            await interaction.response.send_message("Not your rod!", ephemeral=True)
-            return False
-        return True
-    async def on_timeout(self):
-        if self.done: return
-        self.done = True
-        active_casts.pop((self.msg.guild.id, self.member.id), None) if self.msg and self.msg.guild else None
-        try: await self.msg.edit(content=f"{self.member.mention} waited too long... It slipped away! 💨 (bait wasted)", embed=None, view=None)
-        except Exception: pass
-        try:
-            if self.roll.get("bait") and not self.roll.get("bait_consumed"):
-                gid = self.msg.guild.id if self.msg and hasattr(self.msg, "guild") else None
-                if gid:
-                    db.bait_use(gid, self.member.id, self.roll["bait"])
-                    self.roll["bait_consumed"] = True
-        except Exception: pass
-    @discord.ui.button(label="🎣 Reel in!", style=discord.ButtonStyle.success)
-    async def reel(self, interaction, button):
-        if interaction.user.id != self.member.id:
-            await interaction.response.send_message("Not your rod!", ephemeral=True)
-            return
-        if self.done: return
-        self.done = True
-        try: self.stop()
-        except Exception: pass
-        active_casts.pop((interaction.guild.id, self.member.id), None)
-        try:
-            if not interaction.response.is_done():
-                await interaction.response.defer()
-        except Exception: pass
-        # start the QTE minigame (the bar) — rarity emoji shows on the hook (bite moment)
-        view = QTEView(self.member, self.roll, guild=self.guild)
-        try:
-            await self.msg.edit(content=f"Got it! {rarity_hook_text(self.guild, self.roll)} Now HOOK it!", embed=view.make_embed(), view=view)
-            view.msg = self.msg
-        except Exception:
-            return
-        view.task = asyncio.create_task(qte_loop(view))
-
-async def bite_scheduler(msg, member, roll, wait: float, guild=None):
-    try:
-        await asyncio.sleep(wait)
-        gid = msg.guild.id if msg and hasattr(msg, "guild") else None
-        if gid and not active_casts.get((gid, member.id)):
-            return  # cast was cancelled
-        view = BiteView(member, roll, guild=guild)
-        view.msg = msg
-        try:
-            await msg.edit(content=f"{member.mention} 🐟 **BITE!** Hit **Reel in**! ({BITE_WINDOW}s)", embed=None, view=view)
-        except Exception:
-            active_casts.pop((gid, member.id), None) if gid else None
-    except asyncio.CancelledError:
-        pass
-# Bosses = hardest fish: tiny zone on a long 20-cell bar, more time to react.
-BOSS_KEYS = {"cachalot", "kraken", "tide_god", "world_serpent", "neptune", "dreadmaw", "star_eater", "ghost_whale", "coral_colossus", "abyssal_warden", "frost_leviathan", "santa_whale"}
-class QTEView(discord.ui.View):
-    def __init__(self, member, roll, guild=None):
-        super().__init__(timeout=None)
-        self.member = member; self.roll = roll; self.guild = guild
-        self.done = False; self.msg = None
-        f = roll["fish"]
-        rar = f[2] if f else "common"
-        self.is_boss = bool(f) and (f[0] in BOSS_KEYS or rar == "legendary")
-        self.boss_mode = (f[0] if f and f[0] in BOSS_KEYS else "legendary") if self.is_boss else "normal"
-        # longer bar: 15 cells normal (zone of 3 yellows), 20 cells boss (zone of 2)
-        self.bar_len = 20 if self.is_boss else 15
-        if f is None:
-            self.hooks_required = 1
-            self.zone = 5
-        elif self.is_boss:
-            self.hooks_required = 4
-            self.zone = 5
-        else:
-            self.hooks_required = {"common": random.randint(1, 2), "uncommon": random.randint(1, 2), "rare": random.randint(2, 3), "epic": 3, "legendary": 4}[rar]
-            self.zone = {"common": 6, "uncommon": 6, "rare": 5, "epic": 5, "legendary": 5}[rar]
-        self.hooks_done = 0
-        self.misses = 0
-        self.max_misses = 4
-        self.pointer_pos = self.bar_len // 2
-        self.zstart = self.pointer_pos - self.zone // 2
-        self.zone_min = max(0, self.pointer_pos - 3 - self.zone // 2)
-        self.zone_max = min(self.bar_len - self.zone, self.pointer_pos + 3 - self.zone // 2)
-        self.zone_shift = 0
-        self.pulse = 0
-        # faster cursor, faster for rarer fish
-        base = {"common": 0.32, "uncommon": 0.30, "rare": 0.28, "epic": 0.26, "legendary": 0.24}
-        b = base.get(rar, 0.7) if f else 0.7
-        self.tick = max(0.15, b * (1 - min(50, max(-50, roll["res"])) / 100))
-        # escape timer: fish swims away if you wait too long (bait is wasted).
-        # normal: 20-32s, boss: 80-120s. No visible timer.
-        lo, hi = (80, 120) if self.is_boss else (20, 32)
-        self.escape_after = random.uniform(lo, hi)
-        self.task = None
-        self.interaction = None
-        self.zone_dir = random.choice((-1, 1))
-        self.turns = 0
-    def bar(self):
-        if self.is_boss:
-            # Boss patterns rotate: the safe zone slowly drifts and occasionally
-            # pulses smaller, so the player must follow the bar instead of camping.
-            self.pulse += 1
-            if self.pulse % (8 if self.boss_mode in ("kraken", "abyssal_warden") else 12) == 0:
-                self.zone_shift = -self.zone_shift if self.zone_shift else 1
-            if self.boss_mode in ("tide_god", "world_serpent", "coral_colossus"):
-                self.zone_min = max(0, self.pointer_pos - 4 - self.zone // 2)
-                self.zone_max = min(self.bar_len - self.zone, self.pointer_pos + 4 - self.zone // 2)
-            if self.boss_mode in ("star_eater", "abyssal_warden") and self.pulse % 10 == 0:
-                self.zone = 1 if self.zone == 2 else 2
-        cells = ["⬜" if self.zstart <= i < self.zstart + self.zone else "⬛" for i in range(self.bar_len)]
-        # The pointer is on its own row, directly above the target cell.
-        pointer = "".join(" │ " if i == self.pointer_pos else "   " for i in range(self.bar_len)).rstrip()
-        return pointer + "\n" + "".join(cells)
-    def make_embed(self):
-        f = self.roll["fish"]
-        if f is None:
-            it = self.roll.get("item") or self.roll.get("trash")
-            iname = ITEM_BY_KEY.get(it, ("", it or "?"))[1] if it else "junk"
-            e = discord.Embed(title="🎣 Something bites!", description=f"```\n{self.bar()}\n```\nPress **HOOK!** when the pointer is above the white zone!\nYou feel something heavy... maybe **{iname}**?\nWEATHER_EMOJI_PLACEHOLDER", colour=CREAM)
-            e.description = e.description.replace("WEATHER_EMOJI_PLACEHOLDER", f"{WEATHER_EMOJI[self.roll['weather']]} {self.roll['weather'].title()}")
-            return e
-        misses_left = min(self.hooks_done, self.max_misses) - self.misses
-        e = discord.Embed(title="🎣 Something bites!", description=f"```\n{self.bar()}\n```\nPress **HOOK!** when the pointer is above the white zone!\nHooks: **{self.hooks_done}/{self.hooks_required}** · Misses left: **{misses_left}**\nWEATHER_EMOJI_PLACEHOLDER", colour=CREAM)
-        e.description = e.description.replace("WEATHER_EMOJI_PLACEHOLDER", f"{WEATHER_EMOJI[self.roll['weather']]} {self.roll['weather'].title()}")
-        return e
-    async def interaction_check(self, interaction):
-        if interaction.user.id != self.member.id:
-            await interaction.response.send_message("Not your rod!", ephemeral=True)
-            return False
-        return True
-    async def on_timeout(self):
-        if not self.done:
-            self.done = True
-            if self.task: self.task.cancel()
-            try: await self.msg.edit(content="It slipped away...", embed=None, view=None)
-            except Exception: pass
-    @discord.ui.button(label="HOOK!", style=discord.ButtonStyle.success)
-    async def hook(self, interaction, button):
-        if self.done:
-            try:
-                if not interaction.response.is_done():
-                    await interaction.response.defer()
-            except Exception:
-                pass
-            return
-        hit = self.zstart <= self.pointer_pos < self.zstart + self.zone
-        if self.is_boss and self.boss_mode in ("kraken", "dreadmaw") and random.random() < 0.12:
-            hit = False
-        if hit and self.hooks_done + 1 < self.hooks_required:
-            self.hooks_done += 1
-            self.zone = max(2 if self.bar_len <= 15 else 3, self.zone - 1)
-            self.zstart = min(self.zstart, self.bar_len - self.zone)
-            self.turns += 1
-            if random.random() < 0.35:
-                self.zone_dir *= -1
-            button.label = f"HOOK! ({self.hooks_done}/{self.hooks_required})"
-            try:
-                await interaction.response.edit_message(embed=self.make_embed(), view=self)
-            except Exception:
-                pass
-            return
-        if not hit and self.misses < min(self.hooks_done, self.max_misses):
-            self.misses += 1
-            self.turns += 1
-            if random.random() < 0.35:
-                self.zone_dir *= -1
-            button.label = f"HOOK! ({self.hooks_done}/{self.hooks_required})"
-            try:
-                await interaction.response.edit_message(content=f"Missed! You have {min(self.hooks_done, self.max_misses) - self.misses} miss(es) left.", embed=self.make_embed(), view=self)
-            except Exception:
-                pass
-            return
-        self.done = True
-        if self.task:
-            try: self.task.cancel()
-            except Exception: pass
-        try: self.stop()
-        except Exception: pass
-        try:
-            # A final catch writes to SQLite, updates quests, and sends the
-            # public result. Acknowledge the button first so Discord does not
-            # expire the component interaction while that work is running.
-            if not interaction.response.is_done():
-                await interaction.response.defer()
-            await finish_catch(interaction, self.member, self.roll, hit, self.msg)
-        except Exception:
-            try:
-                if interaction.response.is_done():
-                    await interaction.followup.send("Your catch was processed, but the fishing message could not be updated.", ephemeral=True)
-            except Exception:
-                pass
-async def qte_loop(view):
-    import time as _t
-    start = _t.monotonic()
-    try:
-        while not view.done:
-            await asyncio.sleep(view.tick)
-            if view.done: break
-            if _t.monotonic() - start >= view.escape_after:
-                if view.done: break
-                view.done = True
-                try: view.stop()
-                except Exception: pass
-                await escape_catch(view)
-                break
-            view.zstart += view.zone_dir
-            if view.zstart <= view.zone_min:
-                view.zstart = view.zone_min
-                view.zone_dir = 1
-            elif view.zstart >= view.zone_max:
-                view.zstart = view.zone_max
-                view.zone_dir = -1
-            try: await view.msg.edit(embed=view.make_embed(), view=view)
-            except Exception: break
-    except asyncio.CancelledError: pass
-async def escape_catch(view):
-    try:
-        gid = view.msg.guild.id if view.msg and hasattr(view.msg, "guild") else None
-        if view.roll.get("bait") and gid and not view.roll.get("bait_consumed"):
-            db.bait_use(gid, view.member.id, view.roll["bait"])
-            view.roll["bait_consumed"] = True
-    except Exception: pass
-    try: view.stop()
-    except Exception: pass
-    try: await view.msg.edit(content=f"{view.member.mention} waited too long... The fish swam away! (bait wasted)", embed=None, view=None)
-    except Exception: pass
-    if view.task:
-        try: view.task.cancel()
-        except Exception: pass
-async def finish_catch(interaction, member, roll, hit, qte_msg):
-    gid = interaction.guild.id
-    f = roll["fish"]
-    # Bait is consumed when the cast starts. This guard keeps old/in-progress
-    # rolls from consuming it a second time when they finish.
-    if roll["bait"] and not roll.get("bait_consumed"):
-        db.bait_use(gid, member.id, roll["bait"])
-        roll["bait_consumed"] = True
-    if not hit:
-        try: await qte_msg.edit(content=f"{member.mention} missed! It slipped away...", embed=None, view=None)
-        except Exception: pass
-        try: await interaction.response.send_message("Missed!", ephemeral=True)
-        except Exception: pass
-        return
-    if f is None:
-        # item-only catch: no fish this time
-        got = roll.get("item") or roll.get("trash")
-        if got:
-            db.fitem_add(gid, member.id, got)
-            db.conn.execute("INSERT INTO fishing_item_events (guild_id,user_id,item_key,caught_at) VALUES (?,?,?,?)", (gid, member.id, got, int(time.time())))
-            db.conn.commit()
-        iname = ITEM_BY_KEY.get(got, ("", got or "?"))[1] if got else "nothing"
-        notices = _complete_ready_quests(gid, member.id) if got else []
-        txt = f"{member.mention} fished up 📦 **{iname}**! (No fish this time.)" + "".join(notices)
-        e = discord.Embed(title="Caught!", description=txt, colour=PINK)
-        try: await interaction.followup.send(embed=e, ephemeral=False)
-        except Exception:
-            try: await interaction.channel.send(embed=e)
-            except Exception: pass
-        try: await qte_msg.edit(content="Done! See the catch in chat.", embed=None, view=None)
-        except Exception: pass
-        try:
-            if not interaction.response.is_done(): await interaction.response.send_message("Nice catch!", ephemeral=True)
-        except Exception: pass
-        return
-    key, name, rar, mx, price, desc, night, fw, need = f
-    rmoji = FISH_RARITY[rar][2]
-    up = roll["instant"]
-    # Show the amount the current merchant will actually pay per fish.
-    # The old value came from the species base price, while the merchant uses
-    # the rarity-scaled price and today's special offer.
-    sell = fish_sell_price(key)
-    db.fish_add(gid, member.id, key, roll["kg"])
-    await give_xp(member, 5)
-    db.conn.execute("INSERT INTO fish_catch_events (guild_id,user_id,fish_key,kg,weather,is_night,bait_key,shiny,mutation,caught_at) VALUES (?,?,?,?,?,?,?,?,?,?)", (gid, member.id, key, roll["kg"], roll.get("weather", "clear"), roll.get("night", int(is_night())), roll.get("bait", ""), int(roll.get("shiny", False)), roll.get("mut", ""), int(time.time())))
-    db.conn.commit()
-    quest_notice = []
-    if roll.get("rod_special") == "jolly":
-        if random.random() < 0.15:
-            flakes = random.randint(1, 5)
-            db.add_gift(gid, member.id, "snowflake", flakes)
-            quest_notice.append(f"\n❄️ Your JollyJaw Rod shook loose **{flakes} Snowflake{'s' if flakes != 1 else ''}**!")
-        if random.random() < 0.05:
-            db.add_gift(gid, member.id, "tiny_present")
-            quest_notice.append("\n🎁 A **Tiny Present** was tangled in the line!")
-    current = _active_quest(gid, member.id)
-    if current and _quest_complete(gid, member.id, current):
-        _grant_fishing_reward(gid, member.id, current["reward"])
-        db.conn.execute("UPDATE fishing_quests SET status='completed',completed_at=? WHERE guild_id=? AND user_id=?", (int(time.time()), gid, member.id))
-        db.conn.execute("INSERT OR IGNORE INTO fishing_quest_history (guild_id,user_id,quest_key,completed_at) VALUES (?,?,?,?)", (gid, member.id, current["key"], int(time.time())))
-        db.conn.commit()
-        quest_notice.append(f"\n🎉 Quest complete: **{current['title']}**")
-    week, weekly, claimed = _weekly_for(gid, member.id)
-    weekly_value, weekly_goal = _weekly_progress(gid, member.id, weekly)
-    weekly_done = (weekly_value >= weekly_goal)
-    if weekly[0] == "deep_sea_haul":
-        week_start = int((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=datetime.datetime.now(datetime.timezone.utc).weekday())).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-        weekly_done = sum(1 for r in db.conn.execute("SELECT id FROM fish_catch_events WHERE guild_id=? AND user_id=? AND caught_at>=?", (gid, member.id, week_start)).fetchall()) >= 3 and weekly_value >= weekly_goal
-    if weekly_done and not claimed:
-        _grant_fishing_reward(gid, member.id, weekly[3])
-        db.conn.execute("UPDATE fishing_weekly SET claimed=1 WHERE guild_id=? AND user_id=? AND week_key=?", (gid, member.id, week))
-        db.conn.commit()
-        quest_notice.append(f"\n📅 Weekly quest complete: **{weekly[1]}**")
-    label = f"**{name}**"
-    if roll["shiny"]: label = f"✨ **SHINY {name}** ✨"
-    if roll["mut"]: label += f" [{roll['mut']}]"
-    size = fish_size(f, roll["kg"])
-    txt = f"{member.mention} caught {rmoji} {label} — **{size}** · {roll['kg']} kg! ({sell} Mups)\n+✨ +5 XP" + "".join(quest_notice)
-    e = discord.Embed(title="Caught!", description=txt, colour=PINK)
-    try: await interaction.followup.send(embed=e, ephemeral=False)
-    except Exception:
-        try: await interaction.channel.send(embed=e)
-        except Exception: pass
-    try: await qte_msg.edit(content="Done! See the catch in chat.", embed=None, view=None)
-    except Exception: pass
-    try:
-        if not interaction.response.is_done(): await interaction.response.send_message("Nice catch!", ephemeral=True)
-    except Exception: pass
-# ================= FISHINGpt5: fish commands =================
-fish_cd: dict[tuple[int, int], float] = {}
-FISH_CAST_COOLDOWN = 10
-@client.tree.command(name="fish", description="Cast your rod! (fishing channel only)")
-@app_commands.guild_only()
-async def fish(interaction: discord.Interaction):
-    if interaction.channel.id != FISH_CHANNEL_ID:
-        await interaction.response.send_message(f"You can only fish in <#{FISH_CHANNEL_ID}>!", ephemeral=True)
-        return
-    gid, uid = interaction.guild.id, interaction.user.id
-    now = time.time()
-    if active_casts.get((gid, uid)):
-        await interaction.response.send_message("⏳ Your line is already in the water!", ephemeral=True)
-        return
-    if now - fish_cd.get((gid, uid), 0) < FISH_CAST_COOLDOWN:
-        await interaction.response.send_message("Wait a moment, reel it in first...", ephemeral=True)
-        return
-    fish_cd[(gid, uid)] = now
-    rod_key, bait_key = fish_equipped(gid, uid)
-    if rod_key not in db.rod_list(gid, uid) and rod_key != "stick":
-        db.set_flag(gid, uid, "fish_rod", 0)
-        rod_key = "stick"
-    if bait_key:
-        has = dict(db.bait_bag(gid, uid)).get(bait_key, 0)
-        if not has:
-            db.set_flag(gid, uid, "fish_bait", "")
-            bait_key = ""
-    roll = fish_roll(gid, uid)
-    # Consume bait at cast creation, before any message or QTE is shown.
-    # Deleting/dismissing a fishing message must never allow the same bait
-    # to be rerolled into another catch.
-    if roll["bait"]:
-        db.bait_use(gid, uid, roll["bait"])
-        roll["bait_consumed"] = True
-    if roll["instant"]:
-        f = roll["fish"]
-        db.fish_add(gid, uid, f[0], roll["kg"])
-        await give_xp(interaction.user, 5)
-        db.conn.execute("INSERT INTO fish_catch_events (guild_id,user_id,fish_key,kg,weather,is_night,bait_key,shiny,mutation,caught_at) VALUES (?,?,?,?,?,?,?,?,?,?)", (gid, uid, f[0], roll["kg"], roll.get("weather", "clear"), roll.get("night", int(is_night())), roll.get("bait", ""), int(roll.get("shiny", False)), roll.get("mut", ""), int(time.time())))
-        db.conn.commit()
-        notices = _complete_ready_quests(gid, uid)
-        size = fish_size(f, roll["kg"])
-        e = discord.Embed(title="🎣 INSTANT CATCH!", description=f"{interaction.user.mention} caught {FISH_RARITY[f[2]][2]} **{f[1]}** — **{size}** · {roll['kg']} kg! (Tornado luck!)\n✨ +5 XP" + "".join(notices), colour=PINK)
-        await interaction.response.send_message(embed=e)
-        return
-    # cast: wait for a bite, Lure shortens the wait. Only the fisher sees cast/bite/HOOK;
-    # the catch result is public for everyone.
-    wait = bite_wait_seconds(roll.get("lure", 0))
-    lure_txt = roll.get("lure", 0)
-    await interaction.response.send_message(f"🎣 {interaction.user.mention} cast the line... Waiting for a bite... (Lure {lure_txt:+g}%)", ephemeral=True)
-    try: msg = await interaction.original_response()
-    except Exception: return
-    active_casts[(gid, uid)] = True
-    asyncio.create_task(bite_scheduler(msg, interaction.user, roll, wait, guild=interaction.guild))
-
-@client.tree.command(name="fishboss", description="Choose the boss for the next fisher (admins only)")
-@app_commands.describe(boss="The boss that will bite on the next /fish cast")
-@app_commands.choices(boss=[
-    app_commands.Choice(name="Cachalot", value="cachalot"),
-    app_commands.Choice(name="Kraken", value="kraken"),
-    app_commands.Choice(name="Tide God", value="tide_god"),
-    app_commands.Choice(name="World Serpent", value="world_serpent"),
-    app_commands.Choice(name="Neptune's Heir", value="neptune"),
-    app_commands.Choice(name="Dreadmaw", value="dreadmaw"),
-    app_commands.Choice(name="Star Eater", value="star_eater"),
-    app_commands.Choice(name="Ghost Whale", value="ghost_whale"),
-    app_commands.Choice(name="Coral Colossus", value="coral_colossus"),
-    app_commands.Choice(name="Abyssal Warden", value="abyssal_warden"),
-    app_commands.Choice(name="Frost Leviathan", value="frost_leviathan"),
-    app_commands.Choice(name="Santa Whale", value="santa_whale"),
-    app_commands.Choice(name="Clear selection", value="clear"),
-])
-@app_commands.default_permissions(administrator=True)
-@app_commands.guild_only()
-async def fishboss(interaction: discord.Interaction, boss: app_commands.Choice[str]):
-    if not is_server_admin(interaction):
-        await interaction.response.send_message("Only the server creator or admins can choose a fishing boss.", ephemeral=True)
-        return
-    key = "" if boss.value == "clear" else boss.value
-    db.conn.execute("INSERT OR REPLACE INTO fishing_server_settings (guild_id,next_boss) VALUES (?,?)", (interaction.guild.id, key))
-    db.conn.commit()
-    if not key:
-        await interaction.response.send_message("The next-boss selection was cleared.", ephemeral=True)
-        return
-    chosen_fish = FISH_BY_KEY[key]
-    await interaction.response.send_message("🎣 The next fisher will encounter **" + chosen_fish[1] + "**. The selection is consumed by the next /fish cast.")
-
-@client.tree.command(name="weather", description="Check fishing weather")
-@app_commands.guild_only()
-async def weather(interaction: discord.Interaction):
-    w = fish_weather()
-    await interaction.response.send_message(f"{WEATHER_EMOJI[w]} Current weather: **{w.title()}**" + (" — rare fish bite better!" if w in ("rain", "storm") else ""))
-def fish_db_init():
-    for q in ("CREATE TABLE IF NOT EXISTS fish_caught (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, fish_key TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, best_kg REAL NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, user_id, fish_key))",
-              "CREATE TABLE IF NOT EXISTS fish_lifetime (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, fish_key TEXT NOT NULL, total INTEGER NOT NULL DEFAULT 0, best_kg REAL NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, user_id, fish_key))",):
-        db.conn.execute(q)
-    db.conn.commit()
-fish_db_init()
-def fish_db_init2():
-    db.conn.execute("CREATE TABLE IF NOT EXISTS fish_items (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, item_key TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, user_id, item_key))")
-    db.conn.commit()
-fish_db_init2()
-def _fish_add(gid, uid, key, kg):
-    db.conn.execute("INSERT OR IGNORE INTO fish_caught (guild_id,user_id,fish_key,count,best_kg) VALUES (?,?,?,0,0)", (gid, uid, key))
-    db.conn.execute("UPDATE fish_caught SET count=count+1, best_kg=MAX(best_kg,?) WHERE guild_id=? AND user_id=? AND fish_key=?", (kg, gid, uid, key))
-    db.conn.execute("INSERT OR IGNORE INTO fish_lifetime (guild_id,user_id,fish_key,total,best_kg) VALUES (?,?,?,0,0)", (gid, uid, key))
-    db.conn.execute("UPDATE fish_lifetime SET total=total+1, best_kg=MAX(best_kg,?) WHERE guild_id=? AND user_id=? AND fish_key=?", (kg, gid, uid, key))
-    db.conn.commit()
-db.fish_add = _fish_add
-def _fitem_add(gid, uid, key, n=1):
-    db.conn.execute("INSERT OR IGNORE INTO fish_items (guild_id,user_id,item_key,count) VALUES (?,?,?,0)", (gid, uid, key))
-    db.conn.execute("UPDATE fish_items SET count=count+? WHERE guild_id=? AND user_id=? AND item_key=?", (n, gid, uid, key))
-    db.conn.commit()
-db.fitem_add = _fitem_add
-def _rod_list(gid, uid):
-    try:
-        return [r[0] for r in db.conn.execute("SELECT rod_key FROM fish_rods WHERE guild_id=? AND user_id=?", (gid, uid)).fetchall()]
-    except Exception:
-        return []
-db.rod_list = _rod_list
-def _bait_bag(gid, uid):
-    try:
-        return db.conn.execute("SELECT bait_key,count FROM fish_baits WHERE guild_id=? AND user_id=? AND count>0", (gid, uid)).fetchall()
-    except Exception:
-        db.conn.execute("CREATE TABLE IF NOT EXISTS fish_baits (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, bait_key TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, user_id, bait_key))")
-        return []
-db.bait_bag = _bait_bag
-def _bait_use(gid, uid, key):
-    try:
-        db.conn.execute("UPDATE fish_baits SET count=count-1 WHERE guild_id=? AND user_id=? AND bait_key=?", (gid, uid, key))
-        db.conn.execute("DELETE FROM fish_baits WHERE guild_id=? AND user_id=? AND bait_key=? AND count<=0", (gid, uid, key))
-        db.conn.commit()
-    except Exception:
-        pass
-db.bait_use = _bait_use
-@client.tree.command(name="fishbag", description="See your caught fish")
-@app_commands.guild_only()
-async def fishbag(interaction: discord.Interaction):
-    gid, uid = interaction.guild.id, interaction.user.id
-    await interaction.response.defer(ephemeral=True)
-    rk, bk = fish_equipped(gid, uid)
-    rows = db.conn.execute("SELECT fish_key,count,best_kg FROM fish_caught WHERE guild_id=? AND user_id=? AND count>0", (gid, uid)).fetchall()
-    lines = []
-    for k, c, b in rows[:20]:
-        f = FISH_BY_KEY.get(k)
-        if f: lines.append(f"{FISH_RARITY[f[2]][2]} {f[1]} x{c} ({b}kg)")
-    items = db.conn.execute("SELECT item_key,count FROM fish_items WHERE guild_id=? AND user_id=? AND count>0", (gid, uid)).fetchall()
-    for k, c in items[:10]:
-        it = ITEM_BY_KEY.get(k) if 'ITEM_BY_KEY' in globals() else None
-        if it: lines.append(f"📦 {it[1]} x{c}")
-        else: lines.append(f"📦 {k} x{c}")
-    description = "\n".join(lines) or "Empty..."
-    e = discord.Embed(title="FishBag", description=description[:4000], colour=CREAM)
-    e.add_field(name="Rod Equipped", value=ROD_BY_KEY.get(rk, FISH_RODS[0])[1], inline=True)
-    e.add_field(name="Bait Equipped", value=(BAIT_BY_KEY.get(bk, ('','None'))[1] if bk else "None"), inline=True)
-    e.add_field(name="Fish in bag", value=str(sum(r[1] for r in rows)), inline=True)
-    v = discord.ui.View(timeout=300)
-    async def erod_cb(i):
-        if i.user.id != uid: return
-        owned = [r[0] for r in db.conn.execute("SELECT rod_key FROM fish_rods WHERE guild_id=? AND user_id=?", (gid, uid)).fetchall()] or ["stick"]
-        opts = [discord.SelectOption(label=ROD_BY_KEY[k][1], value=k) for k in owned if k in ROD_BY_KEY]
-        sv = discord.ui.View(timeout=120)
-        sel = discord.ui.Select(placeholder="Pick rod", options=opts, min_values=1, max_values=1)
-        async def scb(ii):
-            if ii.user.id != uid: return
-            db.set_flag(gid, uid, "fish_rod", sel.values[0])
-            await ii.response.send_message(f"Equipped **{ROD_BY_KEY[sel.values[0]][1]}**!", ephemeral=True)
-        sel.callback = scb; sv.add_item(sel)
-        await i.response.send_message("Choose rod:", view=sv, ephemeral=True)
-    async def ebait_cb(i):
-        if i.user.id != uid: return
-        owned = db.bait_bag(gid, uid)
-        if not owned:
-            await i.response.send_message("No bait! Buy in /fishshop.", ephemeral=True); return
-        opts = [discord.SelectOption(label=f"{BAIT_BY_KEY[k][1]} x{c}", value=k) for k, c in owned if k in BAIT_BY_KEY]
-        sv = discord.ui.View(timeout=120)
-        sel = discord.ui.Select(placeholder="Pick bait", options=opts, min_values=1, max_values=1)
-        async def scb(ii):
-            if ii.user.id != uid: return
-            db.set_flag(gid, uid, "fish_bait", sel.values[0])
-            await ii.response.send_message(f"Equipped **{BAIT_BY_KEY[sel.values[0]][1]}**!", ephemeral=True)
-        sel.callback = scb; sv.add_item(sel)
-        await i.response.send_message("Choose bait:", view=sv, ephemeral=True)
-    b1 = discord.ui.Button(label="Equip Rod", style=discord.ButtonStyle.primary); b1.callback = erod_cb
-    b2 = discord.ui.Button(label="Equip Bait", style=discord.ButtonStyle.primary); b2.callback = ebait_cb
-    v.add_item(b1); v.add_item(b2)
-    await interaction.edit_original_response(embed=e, view=v)
-@client.tree.command(name="fisherstat", description="Your fishing profile")
-@app_commands.guild_only()
-async def fisherstat(interaction: discord.Interaction):
-    gid, uid = interaction.guild.id, interaction.user.id
-    lvl = level_from_xp(db.get(gid, uid)["xp"])[0]
-    tot, mx = fish_stats_total(gid, uid)
-    rk, _ = fish_equipped(gid, uid)
-    e = discord.Embed(title=f"{interaction.user.display_name} [Lv {lvl}]", colour=PINK)
-    e.set_thumbnail(url=interaction.user.display_avatar.url)
-    e.add_field(name="Level", value=str(lvl), inline=True)
-    e.add_field(name="FishCaught", value=str(tot), inline=True)
-    e.add_field(name="BestRod", value=ROD_BY_KEY.get(rk, FISH_RODS[0])[1], inline=True)
-    e.add_field(name="Max kg", value=f"{mx} kg", inline=True)
-    e.add_field(name="Rarest", value=fish_rarest(gid, uid), inline=True)
-    if lvl < 15: e.add_field(name="Locked for trading [15Lv.]", value="Reach 15!", inline=False)
-    await interaction.response.send_message(embed=e)
-@client.tree.command(name="fishdex", description="Fish bestiary")
-@app_commands.guild_only()
-async def fishdex(interaction: discord.Interaction):
-    gid, uid = interaction.guild.id, interaction.user.id
-    have = {r[0] for r in db.conn.execute("SELECT fish_key FROM fish_caught WHERE guild_id=? AND user_id=? AND count>0", (gid, uid)).fetchall()}
-    try:
-        have |= {r[0] for r in db.conn.execute("SELECT fish_key FROM fish_lifetime WHERE guild_id=? AND user_id=? AND total>0", (gid, uid)).fetchall()}
-    except Exception:
-        pass
-    cells = []
-    for f in FISH_SPECIES:
-        cells.append(f"{FISH_RARITY[f[2]][2]} {f[1]}" if f[0] in have else f"??? ({FISH_RARITY[f[2]][1]})")
-    rows = ["   ".join(cells[i:i+5]) for i in range(0, len(cells), 5)]
-    e = discord.Embed(title=f"Fishdex {len(have)}/{len(FISH_SPECIES)}", description="*" + "\n".join(rows) + "*", colour=PINK)
-    await interaction.response.send_message(embed=e, ephemeral=True)
-@client.tree.command(name="itemdex", description="Item bestiary")
-@app_commands.guild_only()
-async def itemdex(interaction: discord.Interaction):
-    gid, uid = interaction.guild.id, interaction.user.id
-    have = {r[0] for r in db.conn.execute("SELECT item_key FROM fish_items WHERE guild_id=? AND user_id=? AND count>0", (gid, uid)).fetchall()}
-    cells = []
-    for it in FISH_ITEMS:
-        cells.append(f"📦 {it[1]}" if it[0] in have else f"??? ({it[2].title()})")
-    rows = ["   ".join(cells[i:i+4]) for i in range(0, len(cells), 4)]
-    e = discord.Embed(title=f"Itemdex {len(have)}/{len(FISH_ITEMS)}", description="*" + "\n".join(rows) + "*", colour=PINK)
-    await interaction.response.send_message(embed=e, ephemeral=True)
-@client.tree.command(name="fishleaderboard", description="Biggest catches")
-@app_commands.guild_only()
-async def fishleaderboard(interaction: discord.Interaction):
-    rows = db.conn.execute("SELECT user_id,fish_key,best_kg FROM fish_caught WHERE guild_id=? AND best_kg>0 ORDER BY best_kg DESC LIMIT 10", (interaction.guild.id,)).fetchall()
-    lines = []
-    for i, (uid, k, kg) in enumerate(rows, 1):
-        m = interaction.guild.get_member(uid)
-        lines.append(f"#{i} {(m.display_name if m else '?')} {FISH_BY_KEY.get(k, ('','?'))[1]} {kg}kg")
-    await interaction.response.send_message(embed=discord.Embed(title="Biggest Catches", description="\n".join(lines) or "Empty", colour=PINK))
-@client.tree.command(name="merchant", description="Merchant, sell here!")
-@app_commands.guild_only()
-async def merchant(interaction: discord.Interaction):
-    gid, uid = interaction.guild.id, interaction.user.id
-    day, specials = merchant_specials()
-    spec_map = {k: (base, buffed, pct) for k, _, base, buffed, pct in specials}
-    e = discord.Embed(title="🧺 Merchant, Sell here!", description="Today's Special Offer! :3!!", colour=CREAM)
-    for k, name, base, buffed, pct in specials:
-        e.add_field(name=f"⭐ {name}", value=f"Price: {base} -> **{buffed}** (+{pct}%)", inline=False)
-    v = discord.ui.View(timeout=300)
-    sell_fish = discord.ui.Button(label="Sell Fish", style=discord.ButtonStyle.success, emoji="🐟")
-    sell_all = discord.ui.Button(label="Sell Everything", style=discord.ButtonStyle.primary, emoji="🧺")
-    async def _do_sell(i, sell_fish_only):
-        if i.user.id != uid:
-            await i.response.send_message("Not your merchant!", ephemeral=True); return
-        gain = 0; detail = []
-        for k, c in db.conn.execute("SELECT fish_key,count FROM fish_caught WHERE guild_id=? AND user_id=?", (gid, uid)).fetchall():
-            if k in spec_map:
-                _, buffed, pct = spec_map[k]
-                gain += buffed * c; detail.append(f"{FISH_BY_KEY.get(k,(k,k))[1]} x{c} @ {buffed} (special +{pct}%)")
-            else:
-                gain += fish_sell_price(k) * c
-        db.conn.execute("DELETE FROM fish_caught WHERE guild_id=? AND user_id=?", (gid, uid))
-        if not sell_fish_only:
-            for k, c in db.conn.execute("SELECT item_key,count FROM fish_items WHERE guild_id=? AND user_id=?", (gid, uid)).fetchall():
-                gain += item_sell_price(k) * c
-            db.conn.execute("DELETE FROM fish_items WHERE guild_id=? AND user_id=?", (gid, uid))
-        db.conn.commit()
-        if gain: db.add_currency(gid, uid, gain, 0)
-        msg = f"Sold for **{gain}** Mups! :3!!" + ("\n" + "\n".join(detail[:10]) if detail else "")
-        await i.response.send_message(msg if gain else "Nothing to sell!", ephemeral=True)
-    async def sf_cb(i):
-        # Fish picker: choose species + amount
-        if i.user.id != uid:
-            await i.response.send_message("Not your merchant!", ephemeral=True); return
-        rows = db.conn.execute("SELECT fish_key,count FROM fish_caught WHERE guild_id=? AND user_id=? ORDER BY count DESC", (gid, uid)).fetchall()
-        rows = [(k, c) for k, c in rows if FISH_BY_KEY.get(k)]
-        if not rows:
-            await i.response.send_message("Nothing to sell!", ephemeral=True); return
-        opts = []
-        for k, c in rows[:25]:
-            f = FISH_BY_KEY[k]
-            price = spec_map[k][1] if k in spec_map else fish_sell_price(k)
-            star = "⭐ " if k in spec_map else ""
-            opts.append(discord.SelectOption(label=f"{f[1]} x{c}", value=k, description=f"{star}{price} Mups each", emoji="🐟"))
-        v2 = discord.ui.View(timeout=300)
-        sel = discord.ui.Select(placeholder="Choose a fish...", options=opts, min_values=1, max_values=1)
-        class SellModal(discord.ui.Modal, title="Sell fish"):
-            answer = discord.ui.TextInput(label="How many?", placeholder="number or 'all'", default="all", max_length=10)
-            async def on_submit(self, mi: discord.Interaction):
-                fk = sel.values[0] if sel.values else None
-                if not fk:
-                    await mi.response.send_message("Pick a fish first!", ephemeral=True); return
-                have = db.conn.execute("SELECT count FROM fish_caught WHERE guild_id=? AND user_id=? AND fish_key=?", (gid, uid, fk)).fetchone()
-                have = have[0] if have else 0
-                if have <= 0:
-                    await mi.response.send_message("You don't have that fish!", ephemeral=True); return
-                raw = str(self.answer.value or "all").strip().lower()
-                n = have if raw in ("all", "max", "все") else max(0, int(''.join(ch for ch in raw if ch.isdigit()) or 0))
-                n = min(max(n, 1), have)
-                price = spec_map[fk][1] if fk in spec_map else fish_sell_price(fk)
-                gain2 = price * n
-                if n >= have:
-                    db.conn.execute("DELETE FROM fish_caught WHERE guild_id=? AND user_id=? AND fish_key=?", (gid, uid, fk))
-                else:
-                    db.conn.execute("UPDATE fish_caught SET count=count-? WHERE guild_id=? AND user_id=? AND fish_key=?", (n, gid, uid, fk))
-                db.conn.commit(); db.add_currency(gid, uid, gain2, 0)
-                await mi.response.send_message(f"Sold {FISH_BY_KEY[fk][1]} x{n} for **{gain2}** Mups! :3", ephemeral=True)
-        async def sel_cb(si):
-            await si.response.send_modal(SellModal())
-        sel.callback = sel_cb
-        v2.add_item(sel)
-        await i.response.send_message("Pick a fish, then type how many:", view=v2, ephemeral=True)
-    async def sa_cb(i): await _do_sell(i, False)
-    sell_fish.callback = sf_cb; sell_all.callback = sa_cb
-    v.add_item(sell_fish); v.add_item(sell_all)
-    await interaction.response.send_message(embed=e, view=v)
-@client.tree.command(name="fishshop", description="Fishing shop: rods + bait")
-@app_commands.guild_only()
-async def fishshop(interaction: discord.Interaction):
-    gid = interaction.guild.id
-    rods_sorted = sorted([r for r in FISH_RODS if r[3] > 0], key=lambda r: r[3])
-    baits_sorted = sorted([b for b in FISH_BAITS if b[2] > 0], key=lambda b: b[2])
-    pages = max((len(rods_sorted) + 2) // 3, (len(baits_sorted) + 2) // 3)
-    state = {"page": 0}
-    def rod_special_text(rod):
-        special = rod[7]
-        return {"item65": "65% chance to find an item", "night35": "+35 Luck at night", "instant15": "15% instant catch chance", "abyssal25": "25% Abyssal mutation chance", "steady": "+35 Resilience", "boss25": "25% instant catch on bosses", "rareweight": "+25 Luck, Rare+ fish bite more", "nightboss": "Bosses bite twice as often at night", "relic": "+40 Luck, Legendary x1.5", "jolly": "Christmas fish x3, Snowflake and present drops"}.get(special, "No special effect")
-    def bait_special_text(bait):
-        special = bait[8]
-        return {"radioactive": "25% Radioactive mutation chance", "starlight": "Enables Starlight fish", "cachalot": "Enables Cachalot and Kraken fish"}.get(special, "No special effect")
-    def build_embed():
-        pg = state["page"]
-        e = discord.Embed(title="FishShop", description=f"**Pick one below, then press Buy.**\nPage {pg + 1}/{pages}", colour=CREAM)
-        rpage = rods_sorted[pg * 3:pg * 3 + 3]
-        bpage = baits_sorted[pg * 3:pg * 3 + 3]
-        def col3(items, rows_fn, widths):
-            # items: up to 3, padded so the table keeps 3 columns
-            items = list(items) + [None] * (3 - len(items))
-            cols = []
-            for it in items:
-                cols.append(rows_fn(it) if it else [""] * len(widths))
-            lines = []
-            for r in range(len(widths)):
-                parts = []
-                for c in range(3):
-                    parts.append(cols[c][r].ljust(widths[r]))
-                lines.append("  ".join(parts).rstrip())
-            return "\n".join(lines)
-        def rod_rows(rod):
-            k, n, mx, pr, res, luck, lure, sp = rod
-            return [n[:20], f"Price: {pr} Mups", f"Max {mx} kg", f"Resilience {res}%", f"Luck {luck}%", f"Lure {lure}%"]
-        def bait_rows(bait):
-            k, n, pr, lure, luck, res, kg, uses, sp = bait
-            return [n[:20], f"Price: {pr} Mups", f"Lure {lure}%", f"Luck {luck}%", f"Resilience {res}%"]
-        # column widths = widest cell in this page per row (min 20) so columns line up
-        def widths_for(pg_items, rows_fn, nrows, minw=20):
-            w = [minw] * nrows
-            for it in pg_items:
-                for i, cell in enumerate(rows_fn(it)):
-                    w[i] = max(w[i], len(cell) + 2)
-            return w
-        rw = widths_for(rpage, rod_rows, 6)
-        bw = widths_for(bpage, bait_rows, 5)
-        for rod in rpage:
-            k, name, mx, price, res, luck, lure, special = rod
-            e.add_field(name=f"Rod · {name}", value=f"**{price} Mups** · Max {mx} kg\nResilience {res}% · Luck {luck}% · Lure {lure}%\nSpecial · {rod_special_text(rod)}", inline=False)
-        for bait in bpage:
-            k, name, price, lure, luck, res, kg, uses, special = bait
-            e.add_field(name=f"Bait · {name}", value=f"**{price} Mups** · 1 cast each\nLure {lure}% · Luck {luck}% · Resilience {res}% · Weight +{kg} kg\nSpecial · {bait_special_text(bait)}", inline=False)
-        e.description += "\n*1 bait = 1 cast. Use /buybait <name> <amount> for bulk.*"
-        return e
-    def build_opts():
-        pg = state["page"]
-        opts = [discord.SelectOption(label=n, value="r:" + k, description=f"Rod, {pr} Mups") for k, n, mx, pr, res, luck, lure, sp in rods_sorted[pg * 3:pg * 3 + 3]]
-        opts += [discord.SelectOption(label=n, value="b:" + k, description=f"Bait, {pr} Mups") for k, n, pr, lure, luck, res, kg, uses, sp in baits_sorted[pg * 3:pg * 3 + 3]]
-        return opts
-    v = discord.ui.View(timeout=300)
-    sel = discord.ui.Select(placeholder="Choose what to buy...", options=build_opts(), min_values=1, max_values=1)
-    async def sel_cb(i):
-        await i.response.defer()
-    sel.callback = sel_cb
-    v.add_item(sel)
-    async def buy_cb(i):
-        if i.user.id != interaction.user.id:
-            await i.response.send_message("Not your shop!", ephemeral=True); return
-        vv = sel.values[0]
-        if vv.startswith("r:"):
-            pick = next((x for x in rods_sorted if x[0] == vv[2:]), None)
-            if not pick: return
-            if pick[0] in [rr[0] for rr in db.conn.execute("SELECT rod_key FROM fish_rods WHERE guild_id=? AND user_id=?", (gid, i.user.id)).fetchall()]:
-                await i.response.send_message("You already own that rod!", ephemeral=True); return
-            if not db.spend(gid, i.user.id, pick[3], 0):
-                await i.response.send_message(f"Not enough Mups! Need {pick[3]}.", ephemeral=True); return
-            db.conn.execute("INSERT OR IGNORE INTO fish_rods (guild_id,user_id,rod_key) VALUES (?,?,?)", (gid, i.user.id, pick[0]))
-            db.conn.commit()
-            db.set_flag(gid, i.user.id, "fish_rod", pick[0])
-            await i.response.send_message(f"You bought and equipped **{pick[1]}**!", ephemeral=True)
-        else:
-            pick = next((x for x in baits_sorted if x[0] == vv[2:]), None)
-            if not pick: return
-            if not db.spend(gid, i.user.id, pick[2], 0):
-                await i.response.send_message(f"Not enough Mups! Need {pick[2]}.", ephemeral=True); return
-            db.conn.execute("INSERT OR IGNORE INTO fish_baits (guild_id,user_id,bait_key,count) VALUES (?,?,?,0)", (gid, i.user.id, pick[0]))
-            db.conn.execute("UPDATE fish_baits SET count=count+1 WHERE guild_id=? AND user_id=? AND bait_key=?", (gid, i.user.id, pick[0]))
-            db.conn.commit()
-            await i.response.send_message(f"Bought **{pick[1]}** (1 bait = 1 cast)!", ephemeral=True)
-    async def next_cb(i):
-        if i.user.id != interaction.user.id:
-            await i.response.send_message("Not your shop!", ephemeral=True); return
-        state["page"] = (state["page"] + 1) % pages
-        sel.options = build_opts()
-        await i.response.edit_message(embed=build_embed(), view=v)
-    async def prev_cb(i):
-        if i.user.id != interaction.user.id:
-            await i.response.send_message("Not your shop!", ephemeral=True); return
-        state["page"] = (state["page"] - 1) % pages
-        sel.options = build_opts()
-        await i.response.edit_message(embed=build_embed(), view=v)
-    btn = discord.ui.Button(label="Buy", style=discord.ButtonStyle.success)
-    btn.callback = buy_cb
-    prv = discord.ui.Button(label="Previous page", style=discord.ButtonStyle.secondary)
-    prv.callback = prev_cb
-    nxt = discord.ui.Button(label="Next page", style=discord.ButtonStyle.primary)
-    nxt.callback = next_cb
-    v.add_item(btn); v.add_item(prv); v.add_item(nxt)
-    await interaction.response.send_message(embed=build_embed(), view=v)
-@client.tree.command(name="buyrod", description="Buy a rod from the fishshop")
-@app_commands.describe(rod="rod name (any part, e.g. carbon)")
-@app_commands.guild_only()
-async def buyrod(interaction: discord.Interaction, rod: str):
-    gid, uid = interaction.guild.id, interaction.user.id
-    pick = None
-    for rd in FISH_RODS:
-        if rd[3] <= 0: continue   # event rods can't be bought
-        if rod.lower() in rd[1].lower() or rod.lower() == rd[0]:
-            pick = rd
-            break
-    if not pick:
-        await interaction.response.send_message("That rod doesn't exist! Check /fishshop.", ephemeral=True)
-        return
-    if pick[0] in db.rod_list(gid, uid):
-        await interaction.response.send_message("You already own that rod!", ephemeral=True)
-        return
-    if not db.spend(gid, uid, pick[3], 0):
-        await interaction.response.send_message(f"Not enough Mups! Need {pick[3]}.", ephemeral=True)
-        return
-    db.conn.execute("INSERT OR IGNORE INTO fish_rods (guild_id,user_id,rod_key) VALUES (?,?,?)", (gid, uid, pick[0]))
-    db.conn.commit()
-    db.set_flag(gid, uid, "fish_rod", pick[0])
-    await interaction.response.send_message(f"You bought and equipped **{pick[1]}**!")
-@client.tree.command(name="buybait", description="Buy bait from the fishshop")
-@app_commands.describe(bait="bait name", amount="how many (default 1)")
-@app_commands.guild_only()
-async def buybait(interaction: discord.Interaction, bait: str, amount: int = 1):
-    gid, uid = interaction.guild.id, interaction.user.id
-    amount = max(1, min(10, amount))
-    pick = None
-    for b in FISH_BAITS:
-        if b[2] <= 0: continue
-        if bait.lower() in b[1].lower() or bait.lower() == b[0]:
-            pick = b
-            break
-    if not pick:
-        await interaction.response.send_message("Bait not found! (Seaweed, Frog, Beach Glass and Comet Shard can't be bought.)", ephemeral=True)
-        return
-    cost = pick[2] * amount
-    if not db.spend(gid, uid, cost, 0):
-        await interaction.response.send_message(f"Not enough Mups! Need {cost}.", ephemeral=True)
-        return
-    _bait_give(gid, uid, pick[0], amount)
-    await interaction.response.send_message(f"Bought {amount}x **{pick[1]}** ({amount} casts) for {cost} Mups!")
-@client.tree.command(name="open", description="Open a chest (wooden, bait box, treasure...)")
-@app_commands.describe(item="which chest to open")
-@app_commands.guild_only()
-async def openchest(interaction: discord.Interaction, item: str):
-    gid, uid = interaction.guild.id, interaction.user.id
-    bottle = next((x for x in FISH_ITEMS if x[0] == "bottle"), None)
-    bottle_row = db.conn.execute("SELECT count FROM fish_items WHERE guild_id=? AND user_id=? AND item_key='bottle' AND count>0", (gid, uid)).fetchone()
-    if bottle and bottle_row and (item.lower() in bottle[1].lower() or item.lower() == "bottle" or item.lower() == "message in a bottle"):
-        if _active_quest(gid, uid):
-            await interaction.response.send_message("You already have an active quest. Finish it before opening another quest bottle.", ephemeral=True)
-            return
-        quest = _start_next_quest(gid, uid)
-        if not quest:
-            await interaction.response.send_message("You have completed every fishing quest. The bottle is empty.", ephemeral=True)
-            return
-        db.conn.execute("UPDATE fish_items SET count=count-1 WHERE guild_id=? AND user_id=? AND item_key='bottle'", (gid, uid))
-        db.conn.execute("DELETE FROM fish_items WHERE guild_id=? AND user_id=? AND item_key='bottle' AND count<=0", (gid, uid))
-        db.conn.commit()
-        stars = "★" * quest["stars"] + "☆" * (5 - quest["stars"])
-        await interaction.response.send_message(f"📜 **{quest['title']}** {stars}\n\n{quest['description']}\n\nYou received a new quest. Use **/quest** to view your progress.")
-        return
-    row = None
-    for k, c in db.conn.execute("SELECT item_key,count FROM fish_items WHERE guild_id=? AND user_id=? AND count>0", (gid, uid)).fetchall():
-        it = ITEM_BY_KEY.get(k)
-        if it and it[2] == "chest" and (item.lower() in it[1].lower() or item.lower() == k):
-            row = (k, c)
-            break
-    if not row:
-        await interaction.response.send_message("No such chest in your bag!", ephemeral=True)
-        return
-    k = row[0]
-    db.conn.execute("UPDATE fish_items SET count=count-1 WHERE guild_id=? AND user_id=? AND item_key=?", (gid, uid, k))
-    db.conn.execute("DELETE FROM fish_items WHERE guild_id=? AND user_id=? AND item_key=? AND count<=0", (gid, uid, k))
-    db.conn.commit()
-    tier = {"wooden_crate": (50, 150), "bait_box": (0, 0), "treasure_chest": (400, 900), "sea_chest": (700, 1300), "golden_chest": (1200, 2200)}.get(k, (50, 150))
-    coins = random.randint(tier[0], tier[1])
-    msg = f"Opened **{ITEM_BY_KEY[k][1]}**: +{coins} Mups!"
-    if coins: db.add_currency(gid, uid, coins, 0)
-    if k in ("bait_box", "wooden_crate"):
-        b = random.choice([x for x in FISH_BAITS if x[2] > 0])
-        _bait_give(gid, uid, b[0], 5)
-        msg += f" + 5x {b[1]}!"
-    if k in ("sea_chest", "golden_chest") and random.random() < 0.3:
-        f = random.choice([x for x in FISH_SPECIES if x[2] in ("rare", "epic")])
-        db.fish_add(gid, uid, f[0], round(f[3] * 0.5, 2))
-        msg += f" + rare fish **{f[1]}**!"
-    await interaction.response.send_message(msg)
-def _rod_give(gid, uid, key):
-    db.conn.execute("CREATE TABLE IF NOT EXISTS fish_rods (guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, rod_key TEXT NOT NULL, PRIMARY KEY (guild_id, user_id, rod_key))")
-    db.conn.execute("INSERT OR IGNORE INTO fish_rods (guild_id,user_id,rod_key) VALUES (?,?,?)", (gid, uid, key))
-    db.conn.commit()
-def _bait_give2(gid, uid, key, n=1):
-    db.conn.execute("INSERT OR IGNORE INTO fish_baits (guild_id,user_id,bait_key,count) VALUES (?,?,?,0)", (gid, uid, key))
-    db.conn.execute("UPDATE fish_baits SET count=count+? WHERE guild_id=? AND user_id=? AND bait_key=?", (n, gid, uid, key))
-    db.conn.commit()
-try: _bait_give
-except NameError: _bait_give = _bait_give2
-@client.tree.command(name="trade", description="Offer a fish trade")
-@app_commands.describe(user="who to trade with")
-@app_commands.guild_only()
-async def trade(interaction: discord.Interaction, user: discord.Member):
-    gid = interaction.guild.id
-    a, b = interaction.user, user
-    if a.id == b.id:
-        await interaction.response.send_message("You can't trade with yourself!", ephemeral=True)
-        return
-    la = level_from_xp(db.get(gid, a.id)["xp"])[0]
-    lb = level_from_xp(db.get(gid, b.id)["xp"])[0]
-    if la < 15 or lb < 15:
-        await interaction.response.send_message("Both traders need level 15+! (Mups can't be traded, only fish + bait.)", ephemeral=True)
-        return
-    v = discord.ui.View(timeout=600)
-    st = {"af": None, "ab": None, "bf": None, "bb": None, "aok": False, "bok": False}
-    def _of(uid):
-        rows = db.conn.execute("SELECT fish_key,count FROM fish_caught WHERE guild_id=? AND user_id=? AND count>0", (gid, uid)).fetchall()
-        o = [discord.SelectOption(label=f"{FISH_BY_KEY[k][1]} x{c}", value="f:"+k) for k, c in rows if k in FISH_BY_KEY][:25]
-        return o or [discord.SelectOption(label="No fish", value="none")]
-    def _ob(uid):
-        rows = db.conn.execute("SELECT bait_key,count FROM fish_baits WHERE guild_id=? AND user_id=? AND count>0", (gid, uid)).fetchall()
-        o = [discord.SelectOption(label=f"{BAIT_BY_KEY[k][1]} x{c}", value="b:"+k) for k, c in rows if k in BAIT_BY_KEY][:25]
-        return o or [discord.SelectOption(label="No bait", value="none")]
-    def _nm(v):
-        if not v or v == "none": return "- empty -"
-        k = v[2:]
-        if v[0] == "f": return FISH_BY_KEY.get(k, (0, k))[1]
-        return BAIT_BY_KEY.get(k, (0, k))[1]
-    def _tx():
-        return (f"{a.display_name} offers: {_nm(st['af'])} + {_nm(st['ab'])} [{'READY' if st['aok'] else '...'}]\n{b.display_name} offers: {_nm(st['bf'])} + {_nm(st['bb'])} [{'READY' if st['bok'] else '...'}]")
-    async def _mv(giver, getter, vv):
-        if not vv or vv == "none": return True
-        k = vv[2:]
-        if vv[0] == "f":
-            r = db.conn.execute("SELECT count,best_kg FROM fish_caught WHERE guild_id=? AND user_id=? AND fish_key=?", (gid, giver, k)).fetchone()
-            if not r or r[0] < 1: return False
-            best = r[1]
-            db.conn.execute("UPDATE fish_caught SET count=count-1 WHERE guild_id=? AND user_id=? AND fish_key=?", (gid, giver, k))
-            db.conn.execute("DELETE FROM fish_caught WHERE guild_id=? AND user_id=? AND fish_key=? AND count<=0", (gid, giver, k))
-            db.fish_add(gid, getter, k, best)
-        else:
-            r = db.conn.execute("SELECT count FROM fish_baits WHERE guild_id=? AND user_id=? AND bait_key=?", (gid, giver, k)).fetchone()
-            if not r or r[0] < 1: return False
-            db.conn.execute("UPDATE fish_baits SET count=count-1 WHERE guild_id=? AND user_id=? AND bait_key=?", (gid, giver, k))
-            db.conn.execute("DELETE FROM fish_baits WHERE guild_id=? AND user_id=? AND bait_key=? AND count<=0", (gid, giver, k))
-            db.conn.execute("INSERT OR IGNORE INTO fish_baits (guild_id,user_id,bait_key,count) VALUES (?,?,?,0)", (gid, getter, k))
-            db.conn.execute("UPDATE fish_baits SET count=count+1 WHERE guild_id=? AND user_id=? AND bait_key=?", (gid, getter, k))
-        db.conn.commit()
-        return True
-    def _has(uid, vv):
-        if not vv or vv == "none": return True
-        table, column = ("fish_caught", "fish_key") if vv[0] == "f" else ("fish_baits", "bait_key")
-        r = db.conn.execute(f"SELECT count FROM {table} WHERE guild_id=? AND user_id=? AND {column}=?", (gid, uid, vv[2:])).fetchone()
-        return bool(r) and r[0] >= 1
-    async def _swap():
-        offers = ((a.id, b.id, st["af"]), (a.id, b.id, st["ab"]), (b.id, a.id, st["bf"]), (b.id, a.id, st["bb"]))
-        if not all(_has(giver, vv) for giver, _, vv in offers): return False   # check everything first
-        for giver, getter, vv in offers:
-            await _mv(giver, getter, vv)
-        return True
-    sa = discord.ui.Select(placeholder=f"{a.display_name}: fish...", options=_of(a.id))
-    ssa = discord.ui.Select(placeholder=f"{a.display_name}: bait...", options=_ob(a.id))
-    sb = discord.ui.Select(placeholder=f"{b.display_name}: fish...", options=_of(b.id))
-    ssb = discord.ui.Select(placeholder=f"{b.display_name}: bait...", options=_ob(b.id))
-    async def _rf(i):
-        await i.response.edit_message(embed=discord.Embed(title=f"{a.display_name} / {b.display_name} Trade", description=_tx(), colour=CREAM), view=v)
-    async def _fa(i):
-        if i.user.id != a.id: return
-        st["af"] = sa.values[0]; st["aok"] = False; await _rf(i)
-    async def _aa(i):
-        if i.user.id != a.id: return
-        st["ab"] = ssa.values[0]; st["aok"] = False; await _rf(i)
-    async def _fb(i):
-        if i.user.id != b.id: return
-        st["bf"] = sb.values[0]; st["bok"] = False; await _rf(i)
-    async def _ab(i):
-        if i.user.id != b.id: return
-        st["bb"] = ssb.values[0]; st["bok"] = False; await _rf(i)
-    sa.callback = _fa; ssa.callback = _aa; sb.callback = _fb; ssb.callback = _ab
-    for s in (sa, ssa, sb, ssb): v.add_item(s)
-    async def _oka(i):
-        if i.user.id != a.id: return
-        st["aok"] = True
-        if st["aok"] and st["bok"]:
-            ok = await _swap()
-            await i.response.edit_message(content="Trade done!" if ok else "Trade failed: item missing.", embed=None, view=None); v.stop()
-        else: await _rf(i)
-    async def _okb(i):
-        if i.user.id != b.id: return
-        st["bok"] = True
-        if st["aok"] and st["bok"]:
-            ok = await _swap()
-            await i.response.edit_message(content="Trade done!" if ok else "Trade failed: item missing.", embed=None, view=None); v.stop()
-        else: await _rf(i)
-    async def _no(i):
-        if i.user.id not in (a.id, b.id): return
-        await i.response.edit_message(content=f"{i.user.mention} declined the trade.", embed=None, view=None); v.stop()
-    ba = discord.ui.Button(label="READY (1)", style=discord.ButtonStyle.success); ba.callback = _oka
-    bb2 = discord.ui.Button(label="READY (2)", style=discord.ButtonStyle.success); bb2.callback = _okb
-    bn = discord.ui.Button(label="Decline", style=discord.ButtonStyle.danger); bn.callback = _no
-    for x in (ba, bb2, bn): v.add_item(x)
-    await interaction.response.send_message(content=f"{b.mention}, {a.mention} wants to trade!", embed=discord.Embed(title=f"{a.display_name} / {b.display_name} Trade", description=_tx(), colour=CREAM), view=v)
-@client.tree.command(name="golden_bell", description="Ring a Golden Bell: +20 fishing luck and +20% present rewards for one week")
-@app_commands.guild_only()
-async def golden_bell(interaction: discord.Interaction):
-    gid, uid = interaction.guild.id, interaction.user.id
-    now = time.time()
-    end = db.get_flag(gid, uid, "bell_end")
-    if now < end:
-        await interaction.response.send_message(f"Your bell is already ringing! It stops <t:{int(end)}:R>.", ephemeral=True)
-        return
-    if not db.remove_gift(gid, uid, "golden_bell"):
-        await interaction.response.send_message("You don't have a Golden Bell.", ephemeral=True)
-        return
-    db.set_flag(gid, uid, "bell_end", now + 7 * 24 * 3600)
-    await interaction.response.send_message("🔔 *ding ding!* Your Golden Bell rings for one week: +20 fishing luck and +20% present rewards!")
-
-@client.tree.command(name="tree_donate", description="Give Snowflakes to the Christmas Tree (10 Snowflakes = 1 tree XP)")
-@app_commands.describe(amount="How many Snowflakes to give (rounded down to a multiple of 10)")
-@app_commands.guild_only()
-async def tree_donate(interaction: discord.Interaction, amount: app_commands.Range[int, 10, 1000000]):
-    gid, uid = interaction.guild.id, interaction.user.id
-    xp = amount // SNOWFLAKES_PER_TREE_XP
-    cost = xp * SNOWFLAKES_PER_TREE_XP
-    if not db.remove_gift(gid, uid, "snowflake", cost):
-        await interaction.response.send_message("You don't have that many Snowflakes.", ephemeral=True)
-        return
-    old_level, new_level = tree_add(gid, uid, xp)
-    await refresh_christmas_tree(interaction.guild, force=True)
-    text = f"❄️ {interaction.user.mention} gave **{cost}** Snowflakes to the tree (+{xp} tree XP)!"
-    if new_level > old_level:
-        text += f"\n🎄 The tree reached **level {new_level}**!"
-    await interaction.response.send_message(text)
-
 async def tds_notify(guild: discord.Guild, title: str, description: str) -> bool:
     """Sends a TDS request to the moderators. False if there is nowhere to send it."""
     channel = get_mod_log_channel(guild)
@@ -5520,6 +2849,9 @@ async def tds_notify(guild: discord.Guild, title: str, description: str) -> bool
     except (discord.Forbidden, discord.HTTPException): return False
     return True
 
+items.setup(client, db, find_emoji)
+reactroles.setup(client, db)
+serverlogs.setup(client, GUILD_ID)
 tds.setup(client, db, give_xp, find_emoji, tds_notify)
 
 if not TOKEN:
